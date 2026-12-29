@@ -57,8 +57,6 @@ for k, v in (
     ("pending_files", []),   # newly uploaded MP4s waiting for "Index now" vs "Add more"
     ("show_uploader", True), # keeps uploader visible when adding more videos
     ("up_key", 0),           # increments after upload save so uploader resets cleanly
-    ("active_view", "add"),  # "add" | "search"
-    ("auto_routed", False),
     ("last_notice", ""),
 ):
     st.session_state.setdefault(k, v)
@@ -571,13 +569,7 @@ def main() -> None:
     local_videos = sorted(Path(VIDEOS_DIR).glob("*.mp4"), key=lambda p: p.name.lower())
     unindexed_local = [v.name for v in local_videos if v.name not in indexed_names]
 
-    # Auto-route to Search once on initial load if videos are already indexed
-    if not st.session_state.auto_routed:
-        st.session_state.auto_routed = True
-        if indexed_docs and not st.session_state.pending_files:
-            st.session_state.active_view = "search"
-
-    # ── Atmospheric Hero + Inline Command Switcher (NO sidebar!) ──────────────
+    # ── Atmospheric Hero (NO top switcher — Ask appears directly after upload/index!) ──
     st.markdown(
         f'<div class="rc-hero">'
         f'<div class="rc-hero-top">'
@@ -594,29 +586,6 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # Floating top pill bar (only 2 clean modes: Add videos | Search & ask)
-    nav1, nav2, nav_spacer = st.columns([1.2, 1.3, 4], vertical_alignment="center")
-    with nav1:
-        if st.button(
-            f"Add videos ({len(local_videos)})" if local_videos else "Add videos",
-            type="primary" if st.session_state.active_view == "add" else "secondary",
-            use_container_width=True,
-            key="nav_add",
-        ):
-            st.session_state.active_view = "add"
-            st.session_state.show_uploader = True
-            st.rerun()
-    with nav2:
-        if st.button(
-            f"Ask & search ({health['total_docs']})" if health["total_docs"] else "Ask & search",
-            type="primary" if st.session_state.active_view == "search" else "secondary",
-            use_container_width=True,
-            disabled=health["total_docs"] == 0,
-            key="nav_search",
-        ):
-            st.session_state.active_view = "search"
-            st.rerun()
-
     if st.session_state.last_notice:
         st.success(st.session_state.last_notice)
         st.session_state.last_notice = ""
@@ -625,132 +594,128 @@ def main() -> None:
         st.info("No API key set. YouTube URLs with captions index & search with zero keys; add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY for MP4 video analysis and AI answers.")
 
     # ══════════════════════════════════════════════════════════════════════════
-    # VIEW 1: ADD & INDEX (Guided flow — never leaves user stuck!)
+    # STEP 1: ADD VIDEO OR YOUTUBE LINK (always visible, compact inline flow)
     # ══════════════════════════════════════════════════════════════════════════
-    if st.session_state.active_view == "add" or health["total_docs"] == 0:
-        st.markdown('<div class="rc-eyebrow">Option 1 · Paste a YouTube URL (instant captions)</div>', unsafe_allow_html=True)
-        y1, y2, y3 = st.columns([3, 1.3, 1.3], vertical_alignment="center")
-        with y1:
-            yt_url = st.text_input("YouTube URL", placeholder="https://www.youtube.com/watch?v=...", label_visibility="collapsed")
-        with y2:
-            idx_yt = st.button("Index & ask →", type="primary", use_container_width=True, key="yt_idx")
-        with y3:
-            dl_yt = st.button("Save MP4", use_container_width=True, key="yt_dl")
+    st.markdown('<div class="rc-eyebrow">Paste a YouTube URL (instant captions)</div>', unsafe_allow_html=True)
+    y1, y2, y3 = st.columns([3, 1.3, 1.3], vertical_alignment="center")
+    with y1:
+        yt_url = st.text_input("YouTube URL", placeholder="https://www.youtube.com/watch?v=...", label_visibility="collapsed")
+    with y2:
+        idx_yt = st.button("Index captions", type="primary", use_container_width=True, key="yt_idx")
+    with y3:
+        dl_yt = st.button("Save MP4", use_container_width=True, key="yt_dl")
 
-        if idx_yt:
-            if not yt_url.strip():
-                st.warning("Paste a YouTube URL first.")
-            else:
-                try:
-                    with st.spinner("Fetching timestamped captions and indexing..."):
-                        info = ingest_youtube_url(yt_url.strip())
-                    st.session_state.last_notice = f"Indexed {info['document_name']} ({info['chunks']} chunks · {info['embeddings']}). Ask a question below."
-                    st.session_state.active_view = "search"
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"YouTube caption indexing failed: {e}")
+    if idx_yt:
+        if not yt_url.strip():
+            st.warning("Paste a YouTube URL first.")
+        else:
+            try:
+                with st.spinner("Fetching timestamped captions and indexing..."):
+                    info = ingest_youtube_url(yt_url.strip())
+                st.session_state.last_notice = f"Indexed {info['document_name']} ({info['chunks']} chunks · {info['embeddings']}). Ask below."
+                st.rerun()
+            except Exception as e:
+                st.error(f"YouTube caption indexing failed: {e}")
 
-        if dl_yt:
-            if not yt_url.strip():
-                st.warning("Paste a YouTube URL first.")
-            else:
-                try:
-                    with st.spinner("Downloading MP4 via yt-dlp..."):
-                        out_path = download_youtube_video(yt_url.strip())
-                    saved_name = Path(out_path).name
-                    if saved_name not in st.session_state.pending_files:
-                        st.session_state.pending_files.append(saved_name)
-                    st.session_state.show_uploader = False
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Download failed: {e}")
+    if dl_yt:
+        if not yt_url.strip():
+            st.warning("Paste a YouTube URL first.")
+        else:
+            try:
+                with st.spinner("Downloading MP4 via yt-dlp..."):
+                    out_path = download_youtube_video(yt_url.strip())
+                saved_name = Path(out_path).name
+                if saved_name not in st.session_state.pending_files:
+                    st.session_state.pending_files.append(saved_name)
+                st.session_state.show_uploader = False
+                st.rerun()
+            except Exception as e:
+                st.error(f"Download failed: {e}")
 
-        # Smart upload step: if files are pending, ASK whether to proceed or add more!
-        if st.session_state.pending_files:
-            pending_clean = [n for n in st.session_state.pending_files if (Path(VIDEOS_DIR) / n).exists()]
-            st.session_state.pending_files = pending_clean
-            if pending_clean:
-                label_list = ", ".join(_esc(n) for n in pending_clean)
-                n_cnt = len(pending_clean)
-                st.markdown(
-                    f'<div class="rc-prompt">'
-                    f'<p class="rc-prompt-title">{n_cnt} video{"s" if n_cnt > 1 else ""} ready to index</p>'
-                    f'<p class="rc-prompt-sub">{label_list} — index now to start asking questions, or add more videos first.</p>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
-                p1, p2, p3 = st.columns([2, 1.4, 1], vertical_alignment="center")
-                with p1:
-                    if st.button(
-                        f"Index {n_cnt} video{'s' if n_cnt > 1 else ''} & continue →",
-                        type="primary",
-                        use_container_width=True,
-                        key="btn_idx_pending",
-                    ):
-                        ok, bad = _index_files(pending_clean)
-                        for fname, err in bad:
-                            st.error(f"Failed {fname}: {err}")
-                        if ok:
-                            st.session_state.pending_files = []
-                            st.session_state.show_uploader = True
-                            total_new = sum(x["chunks"] for x in ok)
-                            st.session_state.last_notice = f"Indexed {len(ok)} video(s) · {total_new} chunks ready for search."
-                            st.session_state.active_view = "search"
-                            st.rerun()
-                with p2:
-                    if st.button("Add more videos", use_container_width=True, key="btn_add_more"):
-                        st.session_state.show_uploader = True
-                        st.rerun()
-                with p3:
-                    if st.button("Clear queue", use_container_width=True, key="btn_clear_pending"):
+    if st.session_state.show_uploader or not st.session_state.pending_files:
+        st.markdown('<div class="rc-eyebrow">Upload MP4 video(s)</div>', unsafe_allow_html=True)
+        uploads = st.file_uploader(
+            "Upload MP4",
+            type=["mp4"],
+            accept_multiple_files=True,
+            key=f"vid_up_{st.session_state.up_key}",
+            label_visibility="collapsed",
+        )
+        if uploads:
+            added = []
+            for f in uploads:
+                data = f.read()
+                if not data:
+                    continue
+                if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+                    st.error(f"{f.name} exceeds {MAX_UPLOAD_MB} MB limit.")
+                    continue
+                clean_name = safe_filename(f.name, default="video.mp4")
+                if not clean_name.lower().endswith(".mp4"):
+                    clean_name += ".mp4"
+                dest = safe_resolve_child(VIDEOS_DIR, clean_name)
+                dest.write_bytes(data)
+                if clean_name not in st.session_state.pending_files:
+                    st.session_state.pending_files.append(clean_name)
+                added.append(clean_name)
+            if added:
+                st.session_state.up_key += 1
+                st.session_state.show_uploader = False
+                st.rerun()
+
+    # Right below the uploader: confirm index now vs add more videos!
+    if st.session_state.pending_files:
+        pending_clean = [n for n in st.session_state.pending_files if (Path(VIDEOS_DIR) / n).exists()]
+        st.session_state.pending_files = pending_clean
+        if pending_clean:
+            label_list = ", ".join(_esc(n) for n in pending_clean)
+            n_cnt = len(pending_clean)
+            st.markdown(
+                f'<div class="rc-prompt">'
+                f'<p class="rc-prompt-title">{n_cnt} video{"s" if n_cnt > 1 else ""} ready to index</p>'
+                f'<p class="rc-prompt-sub">{label_list} — index now to start asking questions, or add more first.</p>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            p1, p2, p3 = st.columns([2, 1.4, 1], vertical_alignment="center")
+            with p1:
+                if st.button(
+                    f"Index {n_cnt} video{'s' if n_cnt > 1 else ''} & ask →",
+                    type="primary",
+                    use_container_width=True,
+                    key="btn_idx_pending",
+                ):
+                    ok, bad = _index_files(pending_clean)
+                    for fname, err in bad:
+                        st.error(f"Failed {fname}: {err}")
+                    if ok:
                         st.session_state.pending_files = []
                         st.session_state.show_uploader = True
+                        total_new = sum(x["chunks"] for x in ok)
+                        st.session_state.last_notice = f"Indexed {len(ok)} video(s) · {total_new} chunks ready below."
                         st.rerun()
-
-        if st.session_state.show_uploader or not st.session_state.pending_files:
-            st.markdown('<div class="rc-eyebrow">Option 2 · Upload MP4 video(s)</div>', unsafe_allow_html=True)
-            uploads = st.file_uploader(
-                "Upload MP4",
-                type=["mp4"],
-                accept_multiple_files=True,
-                key=f"vid_up_{st.session_state.up_key}",
-                label_visibility="collapsed",
-            )
-            if uploads:
-                added = []
-                for f in uploads:
-                    data = f.read()
-                    if not data:
-                        continue
-                    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-                        st.error(f"{f.name} exceeds {MAX_UPLOAD_MB} MB limit.")
-                        continue
-                    clean_name = safe_filename(f.name, default="video.mp4")
-                    if not clean_name.lower().endswith(".mp4"):
-                        clean_name += ".mp4"
-                    dest = safe_resolve_child(VIDEOS_DIR, clean_name)
-                    dest.write_bytes(data)
-                    if clean_name not in st.session_state.pending_files:
-                        st.session_state.pending_files.append(clean_name)
-                    added.append(clean_name)
-                if added:
-                    # Reset uploader key so Streamlit doesn't re-loop the same file
-                    st.session_state.up_key += 1
-                    st.session_state.show_uploader = False
+            with p2:
+                if st.button("Add more videos", use_container_width=True, key="btn_add_more"):
+                    st.session_state.show_uploader = True
+                    st.rerun()
+            with p3:
+                if st.button("Clear queue", use_container_width=True, key="btn_clear_pending"):
+                    st.session_state.pending_files = []
+                    st.session_state.show_uploader = True
                     st.rerun()
 
-        # Existing local unindexed videos (quick 1-click index-all or per-file actions)
-        remaining = [n for n in unindexed_local if n not in st.session_state.pending_files]
-        if remaining:
-            st.markdown('<div class="rc-eyebrow">Unindexed local videos</div>', unsafe_allow_html=True)
+    # Existing local unindexed videos (compact expandable list if already have indexed videos)
+    remaining = [n for n in unindexed_local if n not in st.session_state.pending_files]
+    if remaining:
+        container = st.expander(f"Unindexed local videos ({len(remaining)})", expanded=not indexed_docs)
+        with container:
             if len(remaining) > 1:
                 if st.button(f"Index all {len(remaining)} local videos →", type="primary", key="btn_idx_all_local"):
                     ok, bad = _index_files(remaining)
                     for fname, err in bad:
                         st.error(f"Failed {fname}: {err}")
                     if ok:
-                        st.session_state.last_notice = f"Indexed {len(ok)} video(s)."
-                        st.session_state.active_view = "search"
+                        st.session_state.last_notice = f"Indexed {len(ok)} video(s). Ask below."
                         st.rerun()
             for fname in remaining:
                 p = Path(VIDEOS_DIR) / fname
@@ -769,8 +734,7 @@ def main() -> None:
                         for fn, err in bad:
                             st.error(f"Failed {fn}: {err}")
                         if ok:
-                            st.session_state.last_notice = f"Indexed {fname}."
-                            st.session_state.active_view = "search"
+                            st.session_state.last_notice = f"Indexed {fname}. Ask below."
                             st.rerun()
                 with c3:
                     if st.button("Delete", key=f"del_one_{fname}", use_container_width=True):
@@ -778,9 +742,9 @@ def main() -> None:
                         st.rerun()
 
     # ══════════════════════════════════════════════════════════════════════════
-    # VIEW 2: UNIFIED SEARCH, Q&A, CLIPS, NOTES & EXPORTS
+    # STEP 2: ASK, SEARCH, CLIPS, NOTES & EXPORTS (appears right below once indexed!)
     # ══════════════════════════════════════════════════════════════════════════
-    if indexed_docs and st.session_state.active_view == "search":
+    if indexed_docs:
         doc_names = [d["document_name"] for d in indexed_docs]
 
         # Clean Command Bar
@@ -828,7 +792,6 @@ def main() -> None:
                     st.session_state.results = []
                     st.session_state.answer = ""
                     st.session_state.history = []
-                    st.session_state.active_view = "add"
                     st.rerun()
 
             st.markdown('<div class="rc-eyebrow" style="margin-top:12px">Indexed videos</div>', unsafe_allow_html=True)
@@ -846,8 +809,6 @@ def main() -> None:
                         delete_document(doc["document_name"])
                         st.session_state.results = []
                         st.session_state.answer = ""
-                        if not list_documents():
-                            st.session_state.active_view = "add"
                         st.rerun()
 
         if ask:

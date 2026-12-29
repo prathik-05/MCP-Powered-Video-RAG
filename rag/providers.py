@@ -1,4 +1,4 @@
-"""Multi-provider AI helpers (Gemini native video, Groq Whisper/Llama, OpenAI, zero-key fallback)."""
+"""Multi-provider AI helpers using zero-SDK Gemini REST API + Groq Whisper/Llama + OpenAI + zero-key fallback."""
 
 import json
 import logging
@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
 
@@ -14,6 +16,8 @@ from config import WHISPER_CHUNK_SEC
 
 load_dotenv()
 logger = logging.getLogger(__name__)
+
+_GEMINI_BASE = "https://generativelanguage.googleapis.com"
 
 
 def _get_secret(name: str) -> str:
@@ -67,6 +71,18 @@ def get_provider_status() -> dict[str, str]:
     return {"video": video, "embeddings": embed, "llm": llm, "has_any_key": str(any(keys.values()))}
 
 
+def _human_error(provider: str, err: Exception) -> str:
+    msg = str(err)
+    low = msg.lower()
+    if "insufficient_quota" in low or "credit_balance_exhausted" in low or "no credits remaining" in low:
+        return f"{provider}: No API credits remaining (add credits or switch to Gemini/Groq free tier)."
+    if "api_key_invalid" in low or "invalid api key" in low or "incorrect api key" in low:
+        return f"{provider}: Invalid API key."
+    if len(msg) > 220:
+        return f"{provider}: {msg[:220]}..."
+    return f"{provider}: {msg}"
+
+
 def _retry(fn, attempts: int = 2, base_delay: float = 1.5):
     last_err = None
     for attempt in range(attempts):
@@ -75,11 +91,135 @@ def _retry(fn, attempts: int = 2, base_delay: float = 1.5):
         except Exception as e:
             last_err = e
             msg = str(e).lower()
+            permanent = any(tok in msg for tok in ("insufficient_quota", "credit_balance_exhausted", "no credits", "invalid_api_key", "incorrect api key"))
             transient = any(tok in msg for tok in ("429", "rate", "timeout", "temporar", "503", "502", "connection"))
-            if not transient or attempt == attempts - 1:
+            if permanent or not transient or attempt == attempts - 1:
                 raise
             time.sleep(base_delay * (2 ** attempt))
     raise last_err  # pragma: no cover
+
+
+def _http_json(method: str, url: str, body: dict | None = None, headers: dict | None = None, timeout: int = 120) -> dict:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    req = Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+    except HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"HTTP {e.code}: {detail}") from e
+
+
+def _gemini_upload_file(video_path: Path, api_key: str) -> tuple[str, str]:
+    """Upload MP4 via Gemini resumable Files REST API (zero google-genai SDK import issues)."""
+    file_size = video_path.stat().st_size
+    start_url = f"{_GEMINI_BASE}/upload/v1beta/files?key={api_key}"
+    start_meta = json.dumps({"file": {"display_name": video_path.name}}).encode("utf-8")
+    start_req = Request(
+        start_url,
+        data=start_meta,
+        headers={
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(file_size),
+            "X-Goog-Upload-Header-Content-Type": "video/mp4",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(start_req, timeout=60) as resp:
+            upload_url = resp.headers.get("X-Goog-Upload-URL") or resp.headers.get("x-goog-upload-url")
+    except HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Upload init failed (HTTP {e.code}): {detail}") from e
+    if not upload_url:
+        raise RuntimeError("Gemini upload did not return an upload URL.")
+
+    payload = video_path.read_bytes()
+    upload_req = Request(
+        upload_url,
+        data=payload,
+        headers={
+            "Content-Length": str(file_size),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(upload_req, timeout=240) as resp:
+            info = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"Upload transfer failed (HTTP {e.code}): {detail}") from e
+
+    file_obj = info.get("file", info)
+    name = file_obj.get("name", "")
+    uri = file_obj.get("uri", "")
+    state = file_obj.get("state", "PROCESSING")
+    deadline = time.time() + 240
+    while state == "PROCESSING":
+        if time.time() > deadline:
+            raise TimeoutError("Timed out waiting for Gemini video processing.")
+        time.sleep(2)
+        polled = _http_json("GET", f"{_GEMINI_BASE}/v1beta/{name}?key={api_key}", timeout=30)
+        state = polled.get("state", "")
+        uri = polled.get("uri", uri)
+    if state == "FAILED":
+        raise RuntimeError("Gemini failed to process video file.")
+    return name, uri
+
+
+def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
+    name, uri = _gemini_upload_file(video_path, api_key)
+    try:
+        prompt = (
+            "Break this video into chronological timestamped segments (15 to 45 seconds each). "
+            "Include BOTH spoken content (transcript/key quotes) AND visual details "
+            "(slides, code, text on screen, actions, objects, scene changes). "
+            "Return ONLY a JSON array of objects with keys: "
+            '"start_time" (number, seconds), "end_time" (number, seconds), "text" (string).'
+        )
+        body = {
+            "contents": [
+                {
+                    "parts": [
+                        {"file_data": {"mime_type": "video/mp4", "file_uri": uri}},
+                        {"text": prompt},
+                    ]
+                }
+            ],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+        }
+        resp = _retry(
+            lambda: _http_json(
+                "POST",
+                f"{_GEMINI_BASE}/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+                body=body,
+                timeout=180,
+            )
+        )
+        candidates = resp.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        raw = "".join(p.get("text", "") for p in parts).strip() or "[]"
+        data = json.loads(raw)
+        segments = []
+        for item in data:
+            txt = str(item.get("text", "")).strip()
+            start = max(0.0, float(item.get("start_time", 0.0)))
+            end = max(float(item.get("end_time", start + 15.0)), start + 1.0)
+            if txt:
+                segments.append({"start_time": start, "end_time": end, "text": txt})
+        return segments
+    finally:
+        if name:
+            try:
+                _http_json("DELETE", f"{_GEMINI_BASE}/v1beta/{name}?key={api_key}", timeout=15)
+            except Exception:
+                pass
 
 
 def _extract_audio_slices(video_path: Path, slice_sec: int = WHISPER_CHUNK_SEC) -> list[tuple[Path, float]]:
@@ -163,52 +303,6 @@ def _transcribe_with_whisper(video_path: Path, provider: str, api_key: str) -> l
         _cleanup_slices(slices)
 
 
-def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(api_key=api_key)
-    uploaded = client.files.upload(file=str(video_path))
-    try:
-        deadline = time.time() + 240
-        while getattr(uploaded.state, "name", str(uploaded.state)) == "PROCESSING":
-            if time.time() > deadline:
-                raise TimeoutError("Timed out waiting for Gemini video processing.")
-            time.sleep(2)
-            uploaded = client.files.get(name=uploaded.name)
-        if getattr(uploaded.state, "name", str(uploaded.state)) == "FAILED":
-            raise RuntimeError("Gemini failed to process video file.")
-
-        prompt = (
-            "Break this video into chronological timestamped segments (15 to 45 seconds each). "
-            "Include BOTH spoken content (transcript/key quotes) AND visual details "
-            "(slides, code, text on screen, actions, objects, scene changes). "
-            "Return ONLY a JSON array of objects with keys: "
-            '"start_time" (number, seconds), "end_time" (number, seconds), "text" (string).'
-        )
-        resp = _retry(
-            lambda: client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=[uploaded, prompt],
-                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
-            )
-        )
-        data = json.loads((resp.text or "[]").strip())
-        segments = []
-        for item in data:
-            txt = str(item.get("text", "")).strip()
-            start = max(0.0, float(item.get("start_time", 0.0)))
-            end = max(float(item.get("end_time", start + 15.0)), start + 1.0)
-            if txt:
-                segments.append({"start_time": start, "end_time": end, "text": txt})
-        return segments
-    finally:
-        try:
-            client.files.delete(name=uploaded.name)
-        except Exception:
-            pass
-
-
 def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
     keys = get_api_keys()
     errors = []
@@ -219,8 +313,8 @@ def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
             if segs:
                 return segs, "gemini-2.5-flash"
         except Exception as e:
-            logger.warning(f"Gemini video analysis failed, trying fallback: {e}")
-            errors.append(f"Gemini: {e}")
+            logger.warning(f"Gemini video analysis failed: {e}")
+            errors.append(_human_error("Gemini", e))
 
     if keys["groq"]:
         try:
@@ -228,8 +322,8 @@ def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
             if segs:
                 return segs, "groq-whisper-v3-turbo"
         except Exception as e:
-            logger.warning(f"Groq Whisper failed, trying fallback: {e}")
-            errors.append(f"Groq: {e}")
+            logger.warning(f"Groq Whisper failed: {e}")
+            errors.append(_human_error("Groq", e))
 
     if keys["openai"]:
         try:
@@ -238,14 +332,14 @@ def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
                 return segs, "openai-whisper-1"
         except Exception as e:
             logger.warning(f"OpenAI Whisper failed: {e}")
-            errors.append(f"OpenAI: {e}")
+            errors.append(_human_error("OpenAI", e))
 
     if not errors:
         raise RuntimeError(
             "No video API key configured. Add GEMINI_API_KEY (free tier), GROQ_API_KEY, "
             "or OPENAI_API_KEY — or paste a YouTube URL to use captions with zero keys."
         )
-    raise RuntimeError("All video analysis providers failed: " + " | ".join(errors))
+    raise RuntimeError(" | ".join(errors))
 
 
 def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
@@ -254,21 +348,30 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
     keys = get_api_keys()
 
     if keys["gemini"]:
-        try:
-            from google import genai
-            client = genai.Client(api_key=keys["gemini"])
-            for model in ("gemini-embedding-001", "text-embedding-004"):
-                try:
-                    vectors = []
-                    for i in range(0, len(texts), 64):
-                        batch = texts[i : i + 64]
-                        res = _retry(lambda b=batch, m=model: client.models.embed_content(model=m, contents=b))
-                        vectors.extend([list(e.values) for e in res.embeddings])
+        for model in ("gemini-embedding-001", "text-embedding-004"):
+            try:
+                vectors = []
+                for i in range(0, len(texts), 64):
+                    batch = texts[i : i + 64]
+                    body = {
+                        "requests": [
+                            {"model": f"models/{model}", "content": {"parts": [{"text": t}]}}
+                            for t in batch
+                        ]
+                    }
+                    res = _retry(
+                        lambda b=body, m=model: _http_json(
+                            "POST",
+                            f"{_GEMINI_BASE}/v1beta/models/{m}:batchEmbedContents?key={keys['gemini']}",
+                            body=b,
+                            timeout=60,
+                        )
+                    )
+                    vectors.extend([e["values"] for e in res.get("embeddings", [])])
+                if len(vectors) == len(texts):
                     return vectors, model
-                except Exception:
-                    continue
-        except Exception as e:
-            logger.warning(f"Gemini embeddings failed, trying fallback: {e}")
+            except Exception as e:
+                logger.warning(f"Gemini embeddings ({model}) failed: {e}")
 
     if keys["openai"]:
         try:
@@ -281,7 +384,7 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
                 vectors.extend([d.embedding for d in res.data])
             return vectors, "text-embedding-3-small"
         except Exception as e:
-            logger.warning(f"OpenAI embeddings failed, falling back to BM25: {e}")
+            logger.warning(f"OpenAI embeddings failed, falling back to BM25: {_human_error('OpenAI', e)}")
 
     return None, "bm25-only"
 
@@ -291,23 +394,26 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
 
     if keys["gemini"]:
         try:
-            from google import genai
-            from google.genai import types
-            client = genai.Client(api_key=keys["gemini"])
+            body = {
+                "system_instruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"parts": [{"text": user_prompt}]}],
+                "generationConfig": {"temperature": temperature},
+            }
             resp = _retry(
-                lambda: client.models.generate_content(
-                    model="gemini-2.5-flash",
-                    contents=user_prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_prompt,
-                        temperature=temperature,
-                    ),
+                lambda: _http_json(
+                    "POST",
+                    f"{_GEMINI_BASE}/v1beta/models/gemini-2.5-flash:generateContent?key={keys['gemini']}",
+                    body=body,
+                    timeout=90,
                 )
             )
-            if resp.text:
-                return resp.text.strip(), "gemini-2.5-flash"
+            candidates = resp.get("candidates") or []
+            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if text:
+                return text, "gemini-2.5-flash"
         except Exception as e:
-            logger.warning(f"Gemini generation failed, trying fallback: {e}")
+            logger.warning(f"Gemini generation failed: {_human_error('Gemini', e)}")
 
     if keys["groq"]:
         try:
@@ -325,7 +431,7 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
             )
             return resp.choices[0].message.content.strip(), "groq-llama-3.3-70b"
         except Exception as e:
-            logger.warning(f"Groq generation failed, trying fallback: {e}")
+            logger.warning(f"Groq generation failed: {_human_error('Groq', e)}")
 
     if keys["openai"]:
         try:
@@ -343,6 +449,6 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
             )
             return resp.choices[0].message.content.strip(), "openai-gpt-4o-mini"
         except Exception as e:
-            logger.warning(f"OpenAI generation failed: {e}")
+            logger.warning(f"OpenAI generation failed: {_human_error('OpenAI', e)}")
 
     return None, "extractive"

@@ -5,7 +5,6 @@ description = "Ragie-free hybrid Video RAG & MCP intelligence platform (Gemini /
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "google-genai>=1.0.0",
     "mcp>=1.9.4",
     "moviepy>=1.0.3",
     "numpy>=1.26.0",
