@@ -50,7 +50,7 @@ def clear_index():
             break
 
 
-def ingest_data(directory,selected_files=None):
+def ingest_data(directory, selected_files=None, max_wait=600):
 
     directory = Path(directory)
 
@@ -58,8 +58,8 @@ def ingest_data(directory,selected_files=None):
         f for f in os.listdir(directory)
         if f.endswith(".mp4")
     ]
-    
-    if selected_files:
+
+    if selected_files is not None:
 
         files = [
             f for f in files
@@ -72,7 +72,10 @@ def ingest_data(directory,selected_files=None):
             "No MP4 files found."
         )
 
-        return
+        return {"ingested": [], "failed": []}
+
+    ingested = []
+    failed = []
 
     for file in files:
 
@@ -97,6 +100,8 @@ def ingest_data(directory,selected_files=None):
                 }
             )
 
+            deadline = time.time() + max_wait
+
             while True:
 
                 status = ragie.documents.get(
@@ -106,14 +111,24 @@ def ingest_data(directory,selected_files=None):
                 if status.status == "ready":
                     break
 
-                time.sleep(1)
+                if status.status in ("failed", "error"):
+                    raise RuntimeError(f"Ragie ingestion ended with status: {status.status}")
+
+                if time.time() > deadline:
+                    raise TimeoutError(f"Timed out waiting for {file} after {max_wait}s")
+
+                time.sleep(2)
 
             logger.info(
                 f"Ingested {file}"
             )
+            ingested.append(file)
 
         except Exception as e:
 
             logger.error(
                 f"Failed {file}: {e}"
             )
+            failed.append((file, str(e)))
+
+    return {"ingested": ingested, "failed": failed}

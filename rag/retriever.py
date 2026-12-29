@@ -24,6 +24,8 @@ ragie = Ragie(
 
 def expand_query(query):
 
+    # Returning only one query prevents hitting
+    # Ragie rate limit (10 requests per minute)
     return [query]
 
 
@@ -185,9 +187,3 @@ def retrieve_data(
     )
 
     return merged[:8]
-
-def expand_query(query):
-
-    # Returning only one query prevents hitting
-    # Ragie rate limit (10 requests per minute)
-    return [query]

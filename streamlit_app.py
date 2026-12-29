@@ -73,6 +73,19 @@ h1, h2, h3 {
     border-radius: 18px;
     padding: 22px;
     text-align: center;
+    min-height: 120px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+}
+.metric-card h2 {
+    white-space: nowrap;
+    margin-bottom: 4px;
+    font-size: 1.65rem;
+}
+.metric-card p {
+    margin: 0;
+    color: #94A3B8;
 }
 
 /* Retrieval Cards */
@@ -224,6 +237,9 @@ def show_video_timeline(results):
         for r in results
     )
 
+    if max_time <= 0:
+        return
+
     width = 60
 
     timeline = ["─"] * width
@@ -326,21 +342,25 @@ if page == "Upload Videos":
         "Download YouTube Video"
     ):
 
-        if youtube_url:
+        if not youtube_url.strip():
+            st.warning("Please paste a YouTube URL first.")
+        else:
+            try:
+                with st.spinner(
+                    "Downloading video..."
+                ):
 
-            with st.spinner(
-                "Downloading video..."
-            ):
+                    path = download_youtube_video(
+                        youtube_url.strip()
+                    )
 
-                path = download_youtube_video(
-                    youtube_url
+                st.success(
+                    "YouTube video downloaded!"
                 )
 
-            st.success(
-                "YouTube video downloaded!"
-            )
-
-            st.video(path)
+                st.video(path)
+            except Exception as e:
+                st.error(f"YouTube download failed: {e}")
 
     # --------------------------------------------
     # LOCAL VIDEO UPLOAD
@@ -392,7 +412,13 @@ if page == "Upload Videos":
 
         for vid in videos:
 
-            st.write(f"✔ {vid.name}")
+            vcol, dcol = st.columns([5, 1])
+            with vcol:
+                st.write(f"✔ {vid.name}")
+            with dcol:
+                if st.button("🗑 Delete", key=f"del_{vid.name}"):
+                    vid.unlink(missing_ok=True)
+                    st.rerun()
 
     else:
 
@@ -438,23 +464,34 @@ elif page == "Ingest Videos":
         "🚀 Start Video Ingestion"
     ):
 
-        with st.spinner(
-            "Indexing videos..."
-        ):
+        if not selected_videos:
+            st.warning("Please upload and select at least one video first.")
+        else:
+            try:
+                with st.spinner(
+                    "Indexing videos..."
+                ):
 
-            if replace_existing:
-                clear_index()
+                    if replace_existing:
+                        clear_index()
 
-            ingest_data(
-                VIDEOS_DIR,
-                selected_files=selected_videos
-            )
+                    summary = ingest_data(
+                        VIDEOS_DIR,
+                        selected_files=selected_videos
+                    )
 
-        st.success(
-            "Video ingestion completed!"
-        )
-
-        st.balloons()
+                if summary and summary.get("failed"):
+                    for fname, err in summary["failed"]:
+                        st.error(f"Failed to ingest {fname}: {err}")
+                if summary and summary.get("ingested"):
+                    st.success(
+                        f"Ingested {len(summary['ingested'])} video(s): {', '.join(summary['ingested'])}"
+                    )
+                    st.balloons()
+                elif not summary or not summary.get("failed"):
+                    st.warning("No videos were ingested.")
+            except Exception as e:
+                st.error(f"Ingestion failed: {e}")
 
 # ------------------------------------------------
 # PAGE — QUESTIONS
@@ -481,9 +518,16 @@ elif page == "Ask Questions":
 
     if st.session_state.chat_history:
 
-        st.subheader(
-            "💬 Conversation History"
-        )
+        hcol, ccol = st.columns([4, 1])
+        with hcol:
+            st.subheader(
+                "💬 Conversation History"
+            )
+        with ccol:
+            if st.button("Clear History"):
+                st.session_state.chat_history = []
+                st.session_state.results = []
+                st.rerun()
 
         for h in reversed(
             st.session_state.chat_history[-5:]
@@ -506,19 +550,28 @@ elif page == "Ask Questions":
 
     if st.button("Retrieve Answer"):
 
-        contextual_query = (
-            build_contextual_query(query)
-        )
+        if not query.strip():
+            st.warning("Please enter a question first.")
+        else:
+            try:
+                contextual_query = (
+                    build_contextual_query(query.strip())
+                )
 
-        st.session_state.results = retrieve_data(
-            contextual_query,
-            document_names=selected_videos
-        )
+                with st.spinner("Searching videos..."):
+                    st.session_state.results = retrieve_data(
+                        contextual_query,
+                        document_names=selected_videos or None
+                    )
 
-        st.session_state.chat_history.append({
-            "query": query,
-            "results": st.session_state.results
-        })
+                st.session_state.chat_history.append({
+                    "query": query.strip(),
+                    "results": st.session_state.results
+                })
+                if not st.session_state.results:
+                    st.info("No matching segments found. Check that your videos are ingested and RAGIE_API_KEY is valid.")
+            except Exception as e:
+                st.error(f"Retrieval failed: {e}")
 
     # --------------------------------------------
     # RESULTS
@@ -597,19 +650,22 @@ elif page == "Ask Questions":
                     key=f"clip_btn_{i}"
                 ):
 
-                    with st.spinner(
-                        "Generating clip..."
-                    ):
+                    try:
+                        with st.spinner(
+                            "Generating clip..."
+                        ):
 
-                        clip = chunk_video(
-                            r["document_name"],
-                            r["start_time"],
-                            r["end_time"]
-                        )
+                            clip = chunk_video(
+                                r["document_name"],
+                                r["start_time"],
+                                r["end_time"]
+                            )
 
-                    st.session_state.clips[
-                        clip_key
-                    ] = str(clip)
+                        st.session_state.clips[
+                            clip_key
+                        ] = str(clip)
+                    except Exception as e:
+                        st.error(f"Failed to generate clip: {e}")
 
             if clip_key in st.session_state.clips:
 
@@ -638,19 +694,25 @@ elif page == "Ask Questions":
 
     if st.button("Generate Notes"):
 
-        with st.spinner(
-            "Generating notes..."
-        ):
+        if not topic.strip():
+            st.warning("Please enter a topic first.")
+        else:
+            try:
+                with st.spinner(
+                    "Generating notes..."
+                ):
 
-            notes = generate_notes(topic)
+                    notes = generate_notes(topic.strip())
 
-        st.session_state.notes_text = notes
+                st.session_state.notes_text = notes
 
-        st.text_area(
-            "Generated Notes",
-            notes,
-            height=320
-        )
+                st.text_area(
+                    "Generated Notes",
+                    notes,
+                    height=320
+                )
+            except Exception as e:
+                st.error(f"Failed to generate notes: {e}")
 
 # ------------------------------------------------
 # PAGE — DOWNLOADS
@@ -676,6 +738,9 @@ elif page == "Downloads":
         ) in enumerate(
             st.session_state.clips.items()
         ):
+
+            if not Path(clip_path).exists():
+                continue
 
             with open(
                 clip_path,
