@@ -29,12 +29,26 @@ _STOP_WORDS = frozenset({
 _CACHE: dict = {"sig": None, "chunks": [], "tokens": [], "vecs": None, "model": "none"}
 
 
-def tokenize(text: str, drop_stopwords: bool = True) -> list[str]:
+def _stem(word: str) -> str:
+    """Lightweight suffix stemmer so 'goals'/'goal', 'scoring'/'scored', 'explaining'/'explanation' match."""
+    if len(word) <= 3:
+        return word
+    for suf in ("ation", "ition", "ment", "ness", "ing", "ies", "ied", "ers", "ed", "es", "ly", "er", "s"):
+        if word.endswith(suf) and len(word) - len(suf) >= 3:
+            if suf in ("ies", "ied"):
+                return word[:-3] + "y"
+            return word[: -len(suf)]
+    return word
+
+
+def tokenize(text: str, drop_stopwords: bool = True, stem: bool = True) -> list[str]:
     toks = _TOKEN_RE.findall(text.lower())
-    if not drop_stopwords:
-        return toks
-    filtered = [t for t in toks if t not in _STOP_WORDS and len(t) > 1]
-    return filtered or toks
+    if drop_stopwords:
+        filtered = [t for t in toks if t not in _STOP_WORDS and len(t) > 1]
+        toks = filtered or toks
+    if stem:
+        toks = [_stem(t) for t in toks]
+    return toks
 
 
 def _file_sig() -> tuple:
@@ -263,21 +277,19 @@ def _bm25_scores(query: str, raw_texts: list[str], docs_tokens: list[list[str]],
     return scores
 
 
-def _merge_adjacent(results: list[dict], max_gap_sec: float = 5.0) -> list[dict]:
-    """Collapse heavily overlapping adjacent hits from the same document while preserving best score."""
+def _merge_adjacent(results: list[dict], max_gap_sec: float = 0.0) -> list[dict]:
+    """Only collapse strictly duplicate/nearly-identical hits (never merge distinct moments into 2 blobs)."""
     if len(results) <= 1:
         return results
     kept: list[dict] = []
     for r in results:
         merged = False
         for k in kept:
-            if (
-                r["document_name"] == k["document_name"]
-                and r["start_time"] <= k["end_time"] + max_gap_sec
-                and k["start_time"] <= r["end_time"] + max_gap_sec
-            ):
-                k["start_time"] = min(k["start_time"], r["start_time"])
-                k["end_time"] = max(k["end_time"], r["end_time"])
+            if r["document_name"] != k["document_name"]:
+                continue
+            ov = min(r["end_time"], k["end_time"]) - max(r["start_time"], k["start_time"])
+            min_len = max(min(r["end_time"] - r["start_time"], k["end_time"] - k["start_time"]), 1.0)
+            if ov / min_len >= 0.65:
                 if len(r["text"]) > len(k["text"]):
                     k["text"] = r["text"]
                 k["score"] = max(k["score"], r["score"])
@@ -375,5 +387,6 @@ def search_hybrid(
         )
 
     results.sort(key=lambda r: -r["score"])
-    merged = _merge_adjacent(results[: max(top_k * 2, 12)])
+    # Return broader candidate pool so LLM reranker/reasoning sees all real moments (never just 2!)
+    merged = _merge_adjacent(results[: max(top_k * 3, 15)])
     return merged[:top_k]

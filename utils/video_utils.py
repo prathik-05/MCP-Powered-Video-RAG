@@ -1,6 +1,8 @@
 """Video clip cutting (MoviePy 1.x & 2.x compatible, path-traversal safe) + timestamp formatting."""
 
+import hashlib
 import logging
+import subprocess
 from pathlib import Path
 
 try:
@@ -10,9 +12,34 @@ except ImportError:
     from moviepy.editor import VideoFileClip
     _MOVIEPY_V2 = False
 
-from config import CHUNKS_DIR, VIDEO_PADDING, VIDEOS_DIR, safe_filename, safe_resolve_child
+from config import CHUNKS_DIR, INDEX_DIR, VIDEO_PADDING, VIDEOS_DIR, safe_filename, safe_resolve_child
 
 logger = logging.getLogger(__name__)
+
+
+def extract_thumbnail(document_name: str, timestamp: float, directory: str = VIDEOS_DIR) -> str | None:
+    """Extract and cache a crisp 320px-wide JPEG frame thumbnail via ffmpeg for instant clip preview."""
+    try:
+        video_path = safe_resolve_child(directory, document_name)
+        if not video_path.exists():
+            return None
+        thumb_dir = Path(INDEX_DIR) / "thumbs"
+        thumb_dir.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha1(f"{video_path.name}:{int(timestamp)}".encode("utf-8")).hexdigest()[:16]
+        thumb_path = thumb_dir / f"{key}.jpg"
+        if thumb_path.exists() and thumb_path.stat().st_size > 0:
+            return str(thumb_path)
+        cmd = [
+            "ffmpeg", "-y", "-ss", str(max(0.0, float(timestamp))),
+            "-i", str(video_path), "-frames:v", "1", "-vf", "scale=320:-1",
+            "-q:v", "4", str(thumb_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, timeout=12)
+        if res.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
+            return str(thumb_path)
+    except Exception as e:
+        logger.debug(f"Thumbnail extraction skipped for {document_name}@{timestamp}: {e}")
+    return None
 
 
 def format_timestamp(seconds: float) -> str:

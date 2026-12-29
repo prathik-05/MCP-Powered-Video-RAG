@@ -113,10 +113,13 @@ def test_atomic_store_cache_merge_and_benchmark():
                     hyb_hit += 1
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
-            # Adjacent merge check: first two ml_course segments overlap (0..30 and 25..55)
+            # Distinct overlapping-by-5s clips should STAY separate (not collapse into 1 blob!)
             gd = store.search_hybrid("gradient descent", query_vector=[1.0, 0.15, 0.0, 0.0], query_embed_model="bench-4d", top_k=5)
-            assert gd[0]["start_time"] == 0 and gd[0]["end_time"] == 55, f"Expected merged 0..55, got {gd[0]}"
+            assert len(gd) >= 2, f"Expected separate clips, got {len(gd)}"
             assert gd[0]["match_type"] == "hybrid"
+
+            # Stemming check: 'goals'/'goal' and 'scoring'/'scored' normalize identically
+            assert store.tokenize("goals scored") == store.tokenize("goal scoring")
 
             # Re-embed replacement check
             store.replace_all_embeddings([[0.1, 0.2, 0.3, 0.4]] * 5, "bench-v2")

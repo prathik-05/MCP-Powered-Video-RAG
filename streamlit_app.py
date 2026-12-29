@@ -1,5 +1,6 @@
-"""Video Intelligence — Single-workspace Ragie-free Hybrid Video RAG & MCP Platform (Raycast Midnight UI)."""
+"""Video Intelligence — Apple-grade Ragie-free Hybrid Video RAG & MCP Platform."""
 
+import base64
 import html
 import json
 from pathlib import Path
@@ -18,10 +19,11 @@ from config import (
     safe_resolve_child,
 )
 from pipeline import (
-    answer_question,
+    answer_with_reasoning,
     chunk_video,
     clear_index,
     delete_document,
+    extract_thumbnail,
     format_timestamp,
     generate_notes,
     get_all_chunks,
@@ -34,10 +36,10 @@ from pipeline import (
     reembed_index,
     retrieve_data,
 )
-from utils.youtube_utils import download_youtube_video
+from utils.youtube_utils import download_youtube_video, extract_youtube_id
 
 st.set_page_config(
-    page_title="Video Intelligence — MCP RAG",
+    page_title="Video Intelligence",
     page_icon="◆",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -50,14 +52,20 @@ for k, v in (
     ("results", []),
     ("last_query", ""),
     ("answer", ""),
+    ("reasoning", ""),
+    ("confidence", ""),
     ("answer_provider", ""),
     ("clips", {}),
     ("history", []),
     ("notes_text", ""),
-    ("pending_files", []),   # newly uploaded MP4s waiting for "Index now" vs "Add more"
-    ("show_uploader", True), # keeps uploader visible when adding more videos
-    ("up_key", 0),           # increments after upload save so uploader resets cleanly
+    ("pending_files", []),
+    ("show_uploader", True),
+    ("up_key", 0),
     ("last_notice", ""),
+    ("filter_mode", "hybrid"),
+    ("filter_top_k", DEFAULT_TOP_K),
+    ("filter_min_score", 0.0),
+    ("filter_docs", None),
 ):
     st.session_state.setdefault(k, v)
 
@@ -76,500 +84,448 @@ def _safe_http_url(url: str) -> str | None:
     return None
 
 
+def _thumb_html(doc_name: str, start_time: float, source_url: str, ts_label: str) -> str:
+    """Return crisp 16:9 thumbnail HTML (local ffmpeg frame, YouTube thumb, or styled poster)."""
+    img_src = None
+    if source_url:
+        yt_id = extract_youtube_id(source_url)
+        if yt_id:
+            img_src = f"https://img.youtube.com/vi/{yt_id}/mqdefault.jpg"
+    if not img_src:
+        tpath = extract_thumbnail(doc_name, start_time)
+        if tpath and Path(tpath).exists():
+            b64 = base64.b64encode(Path(tpath).read_bytes()).decode("ascii")
+            img_src = f"data:image/jpeg;base64,{b64}"
+    if img_src:
+        return (
+            f'<div class="thumb-box">'
+            f'<img src="{img_src}" alt="frame preview" />'
+            f'<span class="thumb-ts">{_esc(ts_label)}</span>'
+            f'</div>'
+        )
+    return (
+        f'<div class="thumb-box thumb-fallback">'
+        f'<span class="thumb-play">▶</span>'
+        f'<span class="thumb-ts">{_esc(ts_label)}</span>'
+        f'</div>'
+    )
+
+
 def _index_files(file_names: list[str]) -> tuple[list[dict], list[tuple[str, str]]]:
     ok, bad = [], []
-    prog = st.progress(0, text="Preparing video indexing...")
+    prog = st.progress(0, text="Preparing video analysis...")
     total = max(len(file_names), 1)
     for idx, fname in enumerate(file_names):
-        prog.progress(idx / total, text=f"Indexing {fname} ({idx + 1}/{len(file_names)})...")
+        prog.progress(idx / total, text=f"Analyzing {fname} ({idx + 1}/{len(file_names)})...")
         try:
             target = safe_resolve_child(VIDEOS_DIR, fname)
-            info = ingest_video(target, document_name=target.name)
-            ok.append(info)
+            ok.append(ingest_video(target, document_name=target.name))
         except Exception as e:
             bad.append((fname, str(e)))
-    prog.progress(1.0, text="Indexing complete.")
+    prog.progress(1.0, text="Done.")
     return ok, bad
 
 
+def _render_add_controls(key_prefix: str = "main") -> None:
+    """Clean YouTube URL + circular + MP4 uploader (used directly when empty, or inside + Add popover)."""
+    st.markdown('<div class="kicker">YouTube link · instant captions</div>', unsafe_allow_html=True)
+    y1, y2, y3 = st.columns([3, 1.3, 1.1], vertical_alignment="center")
+    with y1:
+        yt_url = st.text_input("YouTube URL", placeholder="https://www.youtube.com/watch?v=...", label_visibility="collapsed", key=f"{key_prefix}_yt")
+    with y2:
+        idx_yt = st.button("Index captions", type="primary", use_container_width=True, key=f"{key_prefix}_yt_idx")
+    with y3:
+        dl_yt = st.button("Save MP4", use_container_width=True, key=f"{key_prefix}_yt_dl")
+
+    if idx_yt:
+        if not yt_url.strip():
+            st.warning("Paste a YouTube URL first.")
+        else:
+            try:
+                with st.spinner("Indexing timestamped captions..."):
+                    info = ingest_youtube_url(yt_url.strip())
+                st.session_state.last_notice = f"Indexed {info['document_name']} ({info['chunks']} chunks)."
+                st.rerun()
+            except Exception as e:
+                st.error(f"YouTube indexing failed: {e}")
+
+    if dl_yt:
+        if not yt_url.strip():
+            st.warning("Paste a YouTube URL first.")
+        else:
+            try:
+                with st.spinner("Downloading MP4..."):
+                    out_path = download_youtube_video(yt_url.strip())
+                saved_name = Path(out_path).name
+                if saved_name not in st.session_state.pending_files:
+                    st.session_state.pending_files.append(saved_name)
+                st.session_state.show_uploader = False
+                st.rerun()
+            except Exception as e:
+                st.error(f"Download failed: {e}")
+
+    if st.session_state.show_uploader or not st.session_state.pending_files:
+        st.markdown('<div class="kicker">Upload MP4 video(s)</div>', unsafe_allow_html=True)
+        uploads = st.file_uploader(
+            "Upload MP4",
+            type=["mp4"],
+            accept_multiple_files=True,
+            key=f"{key_prefix}_up_{st.session_state.up_key}",
+            label_visibility="collapsed",
+        )
+        if uploads:
+            added = []
+            for f in uploads:
+                data = f.read()
+                if not data:
+                    continue
+                if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+                    st.error(f"{f.name} exceeds {MAX_UPLOAD_MB} MB limit.")
+                    continue
+                clean = safe_filename(f.name, default="video.mp4")
+                if not clean.lower().endswith(".mp4"):
+                    clean += ".mp4"
+                safe_resolve_child(VIDEOS_DIR, clean).write_bytes(data)
+                if clean not in st.session_state.pending_files:
+                    st.session_state.pending_files.append(clean)
+                added.append(clean)
+            if added:
+                st.session_state.up_key += 1
+                st.session_state.show_uploader = False
+                st.rerun()
+
+    if st.session_state.pending_files:
+        pending_clean = [n for n in st.session_state.pending_files if (Path(VIDEOS_DIR) / n).exists()]
+        st.session_state.pending_files = pending_clean
+        if pending_clean:
+            n_cnt = len(pending_clean)
+            names_html = ", ".join(_esc(n) for n in pending_clean)
+            st.markdown(
+                f'<div class="prompt-card">'
+                f'<div class="prompt-title">{n_cnt} video{"s" if n_cnt > 1 else ""} ready to index</div>'
+                f'<div class="prompt-sub">{names_html}</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            p1, p2, p3 = st.columns([2, 1.3, 1], vertical_alignment="center")
+            with p1:
+                if st.button(f"Index {n_cnt} & ask →", type="primary", use_container_width=True, key=f"{key_prefix}_idx_pend"):
+                    ok, bad = _index_files(pending_clean)
+                    for fn, err in bad:
+                        st.error(f"Failed {fn}: {err}")
+                    if ok:
+                        st.session_state.pending_files = []
+                        st.session_state.show_uploader = True
+                        st.session_state.last_notice = f"Indexed {len(ok)} video(s) ({sum(x['chunks'] for x in ok)} chunks)."
+                        st.rerun()
+            with p2:
+                if st.button("Add more", use_container_width=True, key=f"{key_prefix}_more"):
+                    st.session_state.show_uploader = True
+                    st.rerun()
+            with p3:
+                if st.button("Clear", use_container_width=True, key=f"{key_prefix}_clr"):
+                    st.session_state.pending_files = []
+                    st.session_state.show_uploader = True
+                    st.rerun()
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# DESIGN SYSTEM — Raycast Midnight Command Center (No Sidebar!)
+# DESIGN SYSTEM — Apple Midnight Color Studio (Zero Sidebar, Zero Clutter)
 # ══════════════════════════════════════════════════════════════════════════════
 st.markdown(
     """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
 
 :root {
-  --void:     #040506;
-  --ink:      #07080a;
-  --obsidian: #111214;
-  --graphite: #1b1c1e;
-  --smoke:    #6a6b6c;
-  --ash:      #9c9c9d;
-  --mist:     #e6e6e6;
-  --iron:     #454647;
-  --slate:    #2f3031;
-  --white:    #ffffff;
-  --coral:    #ff6363;
-  --ember:    #452324;
-  --green:    #59d499;
-  --sans:     'Inter', ui-sans-serif, system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif;
-  --mono:     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, monospace;
-  --key:      inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.11), inset 0 -1px 0 rgba(0, 0, 0, 0.28);
-  --key-soft: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 0 0 1px rgba(54, 55, 57, 0.9);
+  --bg:       #07090D;
+  --surface:  #10131C;
+  --surf-2:   #171B26;
+  --line:     rgba(255, 255, 255, 0.08);
+  --line-hi:  rgba(255, 255, 255, 0.18);
+  --ink:      #F5F7FF;
+  --muted:    #939BB0;
+  --dim:      #606980;
+  --indigo:   #6E7BFF;
+  --indigo-2: #8A95FF;
+  --sky:      #38BDF8;
+  --mint:     #34D399;
+  --amber:    #FBBF24;
+  --coral:    #FB7185;
+  --sans:     'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+  --mono:     'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   --ease:     cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(5px); }
+@keyframes rise {
+  from { opacity: 0; transform: translateY(6px); }
   to   { opacity: 1; transform: translateY(0); }
 }
 
 *, *::before, *::after { box-sizing: border-box; }
-html, body, .stApp,
-[data-testid="stAppViewContainer"],
-[data-testid="stHeader"] {
-  background-color: var(--void) !important;
-  color: var(--white) !important;
+html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stHeader"] {
+  background: var(--bg) !important;
+  color: var(--ink) !important;
   font-family: var(--sans) !important;
-  font-feature-settings: 'calt', 'kern', 'liga', 'ss03';
   -webkit-font-smoothing: antialiased;
 }
 .main .block-container {
-  max-width: 1120px !important;
+  max-width: 1180px !important;
   padding: 20px clamp(16px, 3vw, 36px) 56px !important;
   margin: 0 auto !important;
 }
 ::-webkit-scrollbar { width: 6px; height: 6px; }
-::-webkit-scrollbar-thumb { background: var(--slate); border-radius: 9999px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 9999px; }
 
-/* Completely remove sidebar & toggle chrome */
-section[data-testid="stSidebar"],
-[data-testid="collapsedControl"],
-[data-testid="stSidebarCollapseButton"],
-[data-testid="stExpandSidebarButton"],
-#MainMenu, footer, .stDeployButton,
-[data-testid="stAppDeployButton"],
+/* Remove sidebar & Streamlit chrome completely */
+section[data-testid="stSidebar"], [data-testid="collapsedControl"],
+[data-testid="stSidebarCollapseButton"], [data-testid="stExpandSidebarButton"],
+#MainMenu, footer, .stDeployButton, [data-testid="stAppDeployButton"],
 .viewerBadge_container__1QSob { display: none !important; visibility: hidden !important; }
 header[data-testid="stHeader"] { background: transparent !important; height: 0 !important; min-height: 0 !important; }
+[data-testid="stIconMaterial"], .material-symbols-rounded { font-family: 'Material Symbols Rounded' !important; }
 
-/* Protect Material icons inside expanders/widgets */
-[data-testid="stIconMaterial"], .material-symbols-rounded {
-  font-family: 'Material Symbols Rounded' !important;
-}
-
-/* Query highlight */
+/* Query term highlight */
 mark.qhl {
-  background: rgba(255, 99, 99, 0.22);
-  color: var(--white);
+  background: rgba(56, 189, 248, 0.22);
+  color: #FFFFFF;
   border-radius: 4px;
-  padding: 1px 4px;
+  padding: 0 3px;
 }
 
-/* Floating Glass Top Nav + Atmospheric Hero */
-.rc-hero {
+/* Vibrant Apple-grade Hero (shown full when empty, sleek compact bar when indexed!) */
+.hero {
   position: relative;
   overflow: hidden;
-  border-radius: 20px;
-  padding: 24px 28px 22px;
+  border-radius: 22px;
+  padding: 26px 30px;
   margin-bottom: 18px;
+  border: 1px solid var(--line);
   background:
-    radial-gradient(60% 115% at 75% 8%, rgba(20, 60, 163, 0.42) 0%, rgba(2, 25, 59, 0.14) 55%, transparent 100%),
-    radial-gradient(45% 95% at 92% 88%, rgba(255, 99, 99, 0.25) 0%, rgba(69, 35, 36, 0.16) 52%, transparent 100%),
-    var(--ink);
-  box-shadow: var(--key);
-  animation: fadeIn 300ms var(--ease);
+    radial-gradient(65% 130% at 85% 0%, rgba(110, 123, 255, 0.34) 0%, transparent 65%),
+    radial-gradient(45% 110% at 15% 100%, rgba(56, 189, 248, 0.20) 0%, transparent 60%),
+    radial-gradient(35% 90% at 65% 100%, rgba(52, 211, 153, 0.14) 0%, transparent 60%),
+    var(--surface);
+  animation: rise 300ms var(--ease);
 }
-.rc-hero-top {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-.rc-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-  font: 500 13px/1 var(--sans);
-  color: var(--white);
-}
-.rc-diamond {
-  width: 10px;
-  height: 10px;
-  background: var(--coral);
-  transform: rotate(45deg);
-  border-radius: 2px;
+.hero-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.brand { display: inline-flex; align-items: center; gap: 9px; font: 600 14px/1 var(--sans); color: var(--ink); }
+.brand-gem {
+  width: 11px; height: 11px; border-radius: 3px; transform: rotate(45deg);
+  background: linear-gradient(135deg, var(--indigo), var(--sky));
   display: inline-block;
-  flex-shrink: 0;
 }
-.rc-ai-badge {
-  font: 500 10px/1 var(--mono);
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--white);
-  background: var(--ember);
-  border: 1px solid rgba(255, 99, 99, 0.35);
-  border-radius: 6px;
-  padding: 5px 8px;
+.chip-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.pill {
+  font: 500 10px/1 var(--mono); letter-spacing: 0.05em; text-transform: uppercase;
+  padding: 5px 10px; border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line); color: var(--muted);
 }
-.rc-hero h1 {
-  font: 400 clamp(28px, 4.2vw, 48px)/1.12 var(--sans) !important;
-  letter-spacing: 0.004em !important;
-  color: var(--white) !important;
-  margin: 0 !important;
-  padding: 0 !important;
+.pill.indigo { background: rgba(110, 123, 255, 0.16); border-color: rgba(110, 123, 255, 0.4); color: #B4BCFF; }
+.pill.mint   { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.4); color: var(--mint); }
+.pill.sky    { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.4); color: var(--sky); }
+.pill.amber  { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.4); color: var(--amber); }
+.pill.coral  { background: rgba(251, 113, 133, 0.14); border-color: rgba(251, 113, 133, 0.4); color: var(--coral); }
+
+.hero h1 {
+  font: 600 clamp(28px, 4.2vw, 46px)/1.08 var(--sans) !important;
+  letter-spacing: -0.025em !important;
+  margin: 0 !important; padding: 0 !important;
+  background: linear-gradient(120deg, #FFFFFF 0%, #C7D2FE 55%, #7DD3FC 100%);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
 }
-.rc-meta-strip {
-  display: flex;
+.compact-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 12px 16px; border-radius: 16px; margin-bottom: 14px;
+  background:
+    radial-gradient(60% 180% at 90% 50%, rgba(110, 123, 255, 0.22), transparent 70%),
+    var(--surface);
+  border: 1px solid var(--line);
   flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 12px;
-  margin-top: 14px;
-  font: 400 12px/1.2 var(--mono);
-  color: var(--ash);
 }
-.rc-meta-strip b { color: var(--white); font-weight: 500; }
-.rc-pipe { color: var(--slate); }
-
-/* Eyebrows & Titles */
-.rc-eyebrow {
-  font: 500 11px/1.3 var(--mono);
-  letter-spacing: 0.073em;
-  text-transform: uppercase;
-  color: var(--smoke);
-  margin: 18px 0 8px;
-}
-.rc-sec-title {
-  font: 500 18px/1.2 var(--sans);
-  color: var(--white);
-  margin: 4px 0 10px;
+.kicker {
+  font: 500 10px/1.3 var(--mono); letter-spacing: 0.08em; text-transform: uppercase;
+  color: var(--dim); margin: 14px 0 7px;
 }
 
-/* Inset Inputs */
+/* Inputs, Buttons & Popovers */
 .stTextInput input, .stTextArea textarea, [data-baseweb="select"] > div {
   background: rgba(255, 255, 255, 0.05) !important;
-  border: 1px solid var(--slate) !important;
-  border-radius: 8px !important;
-  color: var(--white) !important;
+  border: 1px solid var(--line-hi) !important;
+  border-radius: 12px !important;
+  color: var(--ink) !important;
   font: 400 14px/1.4 var(--sans) !important;
-  min-height: 40px !important;
+  min-height: 44px !important;
   transition: border-color 160ms var(--ease), background-color 160ms var(--ease) !important;
 }
 .stTextInput input:focus, .stTextArea textarea:focus {
-  border-color: var(--ash) !important;
-  background: rgba(255, 255, 255, 0.07) !important;
+  border-color: var(--indigo) !important;
+  background: rgba(255, 255, 255, 0.08) !important;
 }
-.stTextInput input::placeholder { color: var(--smoke) !important; }
-
-/* Buttons — Mist #e6e6e6 neutral primary (Raycast signature) + Slate ghost secondary */
-.stButton > button, .stDownloadButton > button, .stLinkButton > a {
-  background: var(--obsidian) !important;
-  border: 1px solid var(--slate) !important;
-  border-radius: 8px !important;
-  color: var(--mist) !important;
+.stButton > button, .stDownloadButton > button, .stLinkButton > a,
+[data-testid="stPopover"] > button, [data-testid="stFormSubmitButton"] > button {
+  background: var(--surface) !important;
+  border: 1px solid var(--line-hi) !important;
+  border-radius: 12px !important;
+  color: var(--ink) !important;
   font: 500 13px/1 var(--sans) !important;
   padding: 10px 14px !important;
-  min-height: 40px !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
-  transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease) !important;
+  min-height: 42px !important;
+  transition: background-color 160ms var(--ease), border-color 160ms var(--ease), transform 140ms var(--ease) !important;
 }
-.stButton > button:hover, .stDownloadButton > button:hover, .stLinkButton > a:hover {
-  background: var(--graphite) !important;
-  border-color: var(--iron) !important;
-  color: var(--white) !important;
+.stButton > button:hover, .stDownloadButton > button:hover, .stLinkButton > a:hover,
+[data-testid="stPopover"] > button:hover {
+  background: var(--surf-2) !important;
+  border-color: var(--indigo-2) !important;
+  transform: translateY(-1px) !important;
 }
-.stButton > button[kind="primary"],
-.stButton > button[data-testid="stBaseButton-primary"],
-.stDownloadButton > button[kind="primary"] {
-  background: var(--mist) !important;
-  border: 1px solid var(--mist) !important;
-  color: #1b1c1e !important;
-  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.30) !important;
-}
-.stButton > button[kind="primary"] p,
-.stButton > button[data-testid="stBaseButton-primary"] p {
-  color: #1b1c1e !important;
+button[kind="primary"], button[data-testid="stBaseButton-primary"],
+[data-testid="stFormSubmitButton"] button {
+  background: linear-gradient(135deg, #6E7BFF 0%, #4F9CF9 100%) !important;
+  border: none !important;
+  color: #FFFFFF !important;
   font-weight: 600 !important;
 }
-.stButton > button[kind="primary"]:hover,
-.stButton > button[data-testid="stBaseButton-primary"]:hover,
-.stDownloadButton > button[kind="primary"]:hover {
-  background: var(--white) !important;
-  border-color: var(--white) !important;
+button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover,
+[data-testid="stFormSubmitButton"] button:hover {
+  filter: brightness(1.08) !important;
 }
 
-/* Circular + Upload Dropzone (version-proof across Streamlit 1.35+ / Cloud latest) */
+/* Single Circular + Upload Dropzone (never touches file delete/× buttons!) */
 [data-testid="stFileUploaderDropzone"] {
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  justify-content: center !important;
-  text-align: center !important;
-  gap: 14px !important;
-  height: auto !important;
-  min-height: 196px !important;
-  max-height: none !important;
+  display: flex !important; flex-direction: column !important;
+  align-items: center !important; justify-content: center !important;
+  text-align: center !important; gap: 14px !important;
+  height: auto !important; min-height: 190px !important; max-height: none !important;
   overflow: visible !important;
-  background: var(--ink) !important;
-  border: none !important;
-  border-radius: 16px !important;
-  box-shadow: var(--key) !important;
+  background: var(--surface) !important;
+  border: 1px solid var(--line-hi) !important;
+  border-radius: 18px !important;
   padding: 28px 24px !important;
-  transition: background-color 200ms var(--ease) !important;
 }
-[data-testid="stFileUploaderDropzone"]:hover { background: var(--obsidian) !important; }
-[data-testid="stFileUploaderDropzone"] > span {
-  order: -1 !important;
-  display: flex !important;
-  justify-content: center !important;
-  align-items: center !important;
-  margin: 0 !important;
-}
-[data-testid="stFileUploaderDropzoneInstructions"] {
-  order: 1 !important;
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  width: 100% !important;
-  margin: 0 !important;
-}
+[data-testid="stFileUploaderDropzone"]:hover { border-color: rgba(110, 123, 255, 0.6) !important; background: var(--surf-2) !important; }
+[data-testid="stFileUploaderDropzone"] > span { order: -1 !important; display: flex !important; justify-content: center !important; margin: 0 !important; }
+[data-testid="stFileUploaderDropzoneInstructions"] { order: 1 !important; display: flex !important; flex-direction: column !important; align-items: center !important; width: 100% !important; margin: 0 !important; }
 [data-testid="stFileUploaderDropzoneInstructions"] > span { display: none !important; }
-[data-testid="stFileUploaderDropzoneInstructions"] > div {
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  gap: 5px !important;
-  margin: 0 !important;
-}
-[data-testid="stFileUploaderDropzoneInstructions"] > div > span:first-child {
-  font: 500 15px/1.2 var(--sans) !important;
-  color: var(--white) !important;
-}
+[data-testid="stFileUploaderDropzoneInstructions"] > div { display: flex !important; flex-direction: column !important; align-items: center !important; gap: 5px !important; margin: 0 !important; }
+[data-testid="stFileUploaderDropzoneInstructions"] > div > span:first-child { font: 500 15px/1.2 var(--sans) !important; color: var(--ink) !important; }
 [data-testid="stFileUploaderDropzoneInstructions"] > div > span:last-child,
-[data-testid="stFileUploaderDropzoneInstructions"] small {
-  font: 400 11px/1.3 var(--mono) !important;
-  color: var(--smoke) !important;
-  text-transform: uppercase !important;
-  letter-spacing: 0.05em !important;
-}
-/* Target ONLY the Browse/Upload button — never the uploaded file's remove/× button! */
+[data-testid="stFileUploaderDropzoneInstructions"] small { font: 400 10px/1.3 var(--mono) !important; color: var(--muted) !important; text-transform: uppercase !important; letter-spacing: 0.06em !important; }
 [data-testid="stFileUploaderDropzone"] > span > button,
 [data-testid="stFileUploaderDropzone"] > button {
-  position: relative !important;
-  width: 68px !important;
-  height: 68px !important;
-  min-width: 68px !important;
-  min-height: 68px !important;
-  padding: 0 !important;
-  margin: 0 !important;
-  border-radius: 99999px !important;
-  background: var(--obsidian) !important;
-  border: 1px solid var(--slate) !important;
-  box-shadow: var(--key-soft) !important;
-  font-size: 0 !important;
-  line-height: 0 !important;
-  overflow: hidden !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  transition: transform 200ms var(--ease), background-color 200ms var(--ease), border-color 200ms var(--ease) !important;
+  position: relative !important; width: 64px !important; height: 64px !important;
+  min-width: 64px !important; min-height: 64px !important; padding: 0 !important; margin: 0 !important;
+  border-radius: 50% !important;
+  background: rgba(110, 123, 255, 0.16) !important;
+  border: 1.5px solid var(--indigo) !important;
+  font-size: 0 !important; line-height: 0 !important; overflow: hidden !important;
 }
 [data-testid="stFileUploaderDropzone"] > span > button > *,
 [data-testid="stFileUploaderDropzone"] > button > * { display: none !important; }
 [data-testid="stFileUploaderDropzone"] > span > button::after,
 [data-testid="stFileUploaderDropzone"] > button::after {
-  content: '+';
-  position: absolute !important;
-  inset: 0 !important;
-  display: flex !important;
-  align-items: center !important;
-  justify-content: center !important;
-  font: 300 28px/1 var(--sans);
-  color: var(--mist);
+  content: '+'; position: absolute !important; inset: 0 !important;
+  display: flex !important; align-items: center !important; justify-content: center !important;
+  font: 300 28px/1 var(--sans); color: #FFFFFF;
 }
 [data-testid="stFileUploaderDropzone"] > span > button:hover,
-[data-testid="stFileUploaderDropzone"] > button:hover {
-  background: var(--ember) !important;
-  border-color: var(--coral) !important;
-  transform: scale(1.05) !important;
-}
-/* Ensure uploaded file remove/× buttons stay clean and never get turned into + */
+[data-testid="stFileUploaderDropzone"] > button:hover { background: var(--indigo) !important; transform: scale(1.06) !important; }
 [data-testid="stFileUploaderFile"] button,
 [data-testid="stFileUploaderDeleteBtn"] button,
 [data-testid="stFileUploaderFileData"] button {
-  width: auto !important;
-  height: auto !important;
-  min-width: 28px !important;
-  min-height: 28px !important;
-  padding: 4px !important;
-  border-radius: 6px !important;
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-  font-size: 14px !important;
-  line-height: 1 !important;
+  width: auto !important; height: auto !important; min-width: 28px !important; min-height: 28px !important;
+  padding: 4px !important; border-radius: 6px !important; background: transparent !important;
+  border: none !important; font-size: 14px !important; line-height: 1 !important;
 }
 [data-testid="stFileUploaderFile"] button::after,
 [data-testid="stFileUploaderDeleteBtn"] button::after,
-[data-testid="stFileUploaderFileData"] button::after {
-  content: none !important;
-  display: none !important;
-}
+[data-testid="stFileUploaderFileData"] button::after { content: none !important; display: none !important; }
 [data-testid="stFileUploaderFile"] button > *,
 [data-testid="stFileUploaderDeleteBtn"] button > *,
-[data-testid="stFileUploaderFileData"] button > * {
-  display: inline-flex !important;
+[data-testid="stFileUploaderFileData"] button > * { display: inline-flex !important; }
+
+/* Answer & Prompt Cards */
+.prompt-card {
+  background: linear-gradient(135deg, rgba(110, 123, 255, 0.14), rgba(56, 189, 248, 0.08));
+  border: 1px solid rgba(110, 123, 255, 0.35);
+  border-radius: 14px; padding: 14px 18px; margin: 12px 0 10px;
+}
+.prompt-title { font: 600 14px/1.3 var(--sans); color: var(--ink); }
+.prompt-sub { font: 400 12px/1.4 var(--mono); color: var(--muted); margin-top: 3px; }
+
+.ans-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px;
+  background: linear-gradient(90deg, rgba(110, 123, 255, 0.18), rgba(52, 211, 153, 0.08));
+  border: 1px solid rgba(110, 123, 255, 0.35);
+  border-radius: 12px; padding: 10px 16px; margin: 16px 0 8px;
+}
+.ans-label { font: 600 11px/1 var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: #FFFFFF; }
+.reason-line {
+  font: 400 12px/1.5 var(--sans); color: var(--muted);
+  border-left: 2px solid var(--sky); padding: 4px 12px; margin: 8px 0 14px;
 }
 
-/* Pending-upload prompt card (tactile warm tint) */
-.rc-prompt {
-  background: var(--ember);
-  border: 1px solid rgba(255, 99, 99, 0.30);
-  border-radius: 14px;
-  padding: 14px 18px;
-  margin: 12px 0 10px;
-  animation: fadeIn 260ms var(--ease);
+/* Clip Thumbnail Cards */
+.clip-card {
+  background: var(--surface); border: 1px solid var(--line);
+  border-radius: 16px; overflow: hidden; margin-bottom: 10px;
+  transition: border-color 180ms var(--ease);
+  animation: rise 260ms var(--ease);
 }
-.rc-prompt-title {
-  font: 500 14px/1.3 var(--sans);
-  color: var(--white);
-  margin: 0 0 4px;
+.clip-card:hover { border-color: rgba(110, 123, 255, 0.45); }
+.thumb-box {
+  position: relative; width: 100%; aspect-ratio: 16 / 9;
+  background: #0B0D14; overflow: hidden;
 }
-.rc-prompt-sub {
-  font: 400 12px/1.4 var(--mono);
-  color: var(--mist);
-  margin: 0;
+.thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-fallback {
+  display: flex; align-items: center; justify-content: center;
+  background: linear-gradient(135deg, #111524, #1A1F33);
 }
+.thumb-play { font-size: 26px; color: rgba(255, 255, 255, 0.55); }
+.thumb-ts {
+  position: absolute; bottom: 8px; right: 8px;
+  font: 500 11px/1 var(--mono); color: #FFFFFF;
+  background: rgba(7, 9, 13, 0.82); border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px; padding: 4px 7px;
+}
+.clip-body { padding: 14px 16px; }
+.clip-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.clip-title { font: 600 13px/1.2 var(--sans); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-text { font: 400 13px/1.55 var(--sans); color: var(--muted); margin: 0; }
+.clip-bar { height: 3px; background: rgba(255, 255, 255, 0.07); border-radius: 9999px; overflow: hidden; margin-top: 10px; }
+.clip-bar-fill { height: 100%; border-radius: 9999px; background: linear-gradient(90deg, var(--indigo), var(--sky)); }
 
-/* Rows & Cards (zero vertical stagger) */
-.rc-file-row {
-  background: var(--ink);
-  border-radius: 10px;
-  box-shadow: var(--key-soft);
-  height: 40px;
-  padding: 0 14px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
+/* File row (0px stagger) */
+.file-row {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+  height: 42px; padding: 0 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px;
 }
-div[data-testid="stMarkdownContainer"]:has(.rc-file-row),
-div[data-testid="stMarkdown"]:has(.rc-file-row),
-div[data-testid="stElementContainer"]:has(.rc-file-row) {
-  margin-bottom: 0 !important;
-  padding-bottom: 0 !important;
-  line-height: 1 !important;
-}
-.rc-fname {
-  font: 500 13px/1 var(--sans);
-  color: var(--white);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.rc-badge {
-  font: 400 10px/1 var(--mono);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  background: var(--graphite);
-  color: var(--ash);
-  border-radius: 6px;
-  padding: 4px 7px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.rc-badge.coral { background: var(--ember); color: var(--coral); }
-.rc-badge.ok    { background: rgba(89, 212, 153, 0.12); color: var(--green); }
-
-.rc-card {
-  background: var(--ink);
-  border-radius: 16px;
-  box-shadow: var(--key-soft);
-  padding: 18px 20px;
-  margin-bottom: 12px;
-  animation: fadeIn 260ms var(--ease);
-}
-.rc-card-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  padding-bottom: 10px;
-  margin-bottom: 10px;
-  border-bottom: 1px solid var(--graphite);
-}
-.rc-seg-meta {
-  font: 400 11px/1 var(--mono);
-  color: var(--smoke);
-  display: flex;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
-}
-.rc-seg-meta b { color: var(--mist); font-weight: 500; }
-.rc-body { font: 400 14px/1.62 var(--sans); color: var(--mist); margin: 0; }
-.rc-bar { height: 3px; background: var(--graphite); border-radius: 9999px; overflow: hidden; margin-top: 12px; }
-.rc-bar-fill { height: 100%; background: var(--coral); border-radius: 9999px; }
-
-.rc-answer-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  background: var(--ember);
-  border: 1px solid rgba(255, 99, 99, 0.30);
-  border-radius: 10px;
-  padding: 10px 16px;
-  margin: 14px 0 8px;
-}
-.rc-answer-head span:first-child { font: 500 11px/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--white); }
+div[data-testid="stMarkdownContainer"]:has(.file-row),
+div[data-testid="stMarkdown"]:has(.file-row),
+div[data-testid="stElementContainer"]:has(.file-row) { margin-bottom: 0 !important; padding-bottom: 0 !important; line-height: 1 !important; }
+.fname { font: 500 13px/1 var(--sans); color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Timeline */
-.tl-wrap {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font: 400 11px/1 var(--mono);
-  color: var(--smoke);
-  margin: 6px 0 14px;
-}
-.tl-track { position: relative; flex: 1; height: 4px; background: var(--graphite); border-radius: 9999px; }
-.tl-dot { position: absolute; top: -3px; width: 10px; height: 10px; border-radius: 50%; background: var(--coral); transform: translateX(-50%); }
+.tl-wrap { display: flex; align-items: center; gap: 10px; font: 400 11px/1 var(--mono); color: var(--dim); margin: 4px 0 14px; }
+.tl-track { position: relative; flex: 1; height: 4px; background: rgba(255, 255, 255, 0.09); border-radius: 9999px; }
+.tl-dot { position: absolute; top: -4px; width: 12px; height: 12px; border-radius: 50%; background: var(--sky); border: 2px solid var(--bg); transform: translateX(-50%); }
 
-/* Runtime Footer Strip (Raycast signature monospace pipe strip) */
-.rc-footer {
-  margin-top: 36px;
-  padding-top: 16px;
-  border-top: 1px solid var(--graphite);
-  display: flex;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  font: 400 11px/1.4 var(--mono);
-  color: var(--smoke);
-  text-align: center;
+/* Runtime Footer */
+.foot {
+  margin-top: 32px; padding-top: 14px; border-top: 1px solid var(--line);
+  display: flex; justify-content: center; flex-wrap: wrap; gap: 6px 14px;
+  font: 400 11px/1.4 var(--mono); color: var(--dim); text-align: center;
 }
-.rc-footer b { color: var(--ash); font-weight: 500; }
+.foot b { color: var(--muted); font-weight: 500; }
 
-/* Divider & Expander */
-[data-testid="stExpander"] {
-  background: var(--ink) !important;
-  border: 1px solid var(--graphite) !important;
-  border-radius: 12px !important;
-  margin-top: 12px !important;
-}
-.stAlert {
-  background: var(--obsidian) !important;
-  border: 1px solid var(--graphite) !important;
-  border-radius: 12px !important;
-  color: var(--mist) !important;
-}
+[data-testid="stExpander"] { background: var(--surface) !important; border: 1px solid var(--line) !important; border-radius: 14px !important; margin-top: 10px !important; }
+.stAlert { background: var(--surface) !important; border: 1px solid var(--line) !important; border-radius: 12px !important; color: var(--ink) !important; }
+
 @media (max-width: 640px) {
-  .main .block-container { padding: 14px 14px 40px !important; }
-  .rc-hero { padding: 20px 18px; }
-  .rc-pipe { display: none; }
-  .rc-meta-strip { gap: 6px 14px; }
+  .main .block-container { padding: 14px 12px 40px !important; }
+  .hero { padding: 20px 18px; }
+  .sep { display: none; }
 }
 </style>
 """,
@@ -601,303 +557,244 @@ def main() -> None:
     local_videos = sorted(Path(VIDEOS_DIR).glob("*.mp4"), key=lambda p: p.name.lower())
     unindexed_local = [v.name for v in local_videos if v.name not in indexed_names]
 
-    # ── Atmospheric Hero (NO top switcher — Ask appears directly after upload/index!) ──
-    st.markdown(
-        f'<div class="rc-hero">'
-        f'<div class="rc-hero-top">'
-        f'<span class="rc-brand"><span class="rc-diamond"></span>Video Intelligence</span>'
-        f'<span class="rc-ai-badge">MCP · Hybrid RAG</span>'
-        f'</div>'
-        f'<h1>Search every frame.</h1>'
-        f'<div class="rc-meta-strip">'
-        f'<span><b>{len(local_videos)}</b> local</span><span class="rc-pipe">|</span>'
-        f'<span><b>{health["total_docs"]}</b> indexed</span><span class="rc-pipe">|</span>'
-        f'<span><b>{health["total_chunks"]}</b> chunks</span><span class="rc-pipe">|</span>'
-        f'<span>{"Hybrid RRF" if health["has_vectors"] else "BM25 lexical"}</span>'
-        f'</div></div>',
-        unsafe_allow_html=True,
-    )
-
     if st.session_state.last_notice:
         st.success(st.session_state.last_notice)
         st.session_state.last_notice = ""
 
-    if status["has_any_key"] == "False":
-        st.info("No API key set. YouTube URLs with captions index & search with zero keys; add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY for MP4 video analysis and AI answers.")
-
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 1: ADD VIDEO OR YOUTUBE LINK (always visible, compact inline flow)
+    # STATE A: NO VIDEOS INDEXED YET -> CLEAN FOCUSED ONBOARDING
     # ══════════════════════════════════════════════════════════════════════════
-    st.markdown('<div class="rc-eyebrow">Paste a YouTube URL (instant captions)</div>', unsafe_allow_html=True)
-    y1, y2, y3 = st.columns([3, 1.3, 1.3], vertical_alignment="center")
-    with y1:
-        yt_url = st.text_input("YouTube URL", placeholder="https://www.youtube.com/watch?v=...", label_visibility="collapsed")
-    with y2:
-        idx_yt = st.button("Index captions", type="primary", use_container_width=True, key="yt_idx")
-    with y3:
-        dl_yt = st.button("Save MP4", use_container_width=True, key="yt_dl")
-
-    if idx_yt:
-        if not yt_url.strip():
-            st.warning("Paste a YouTube URL first.")
-        else:
-            try:
-                with st.spinner("Fetching timestamped captions and indexing..."):
-                    info = ingest_youtube_url(yt_url.strip())
-                st.session_state.last_notice = f"Indexed {info['document_name']} ({info['chunks']} chunks · {info['embeddings']}). Ask below."
-                st.rerun()
-            except Exception as e:
-                st.error(f"YouTube caption indexing failed: {e}")
-
-    if dl_yt:
-        if not yt_url.strip():
-            st.warning("Paste a YouTube URL first.")
-        else:
-            try:
-                with st.spinner("Downloading MP4 via yt-dlp..."):
-                    out_path = download_youtube_video(yt_url.strip())
-                saved_name = Path(out_path).name
-                if saved_name not in st.session_state.pending_files:
-                    st.session_state.pending_files.append(saved_name)
-                st.session_state.show_uploader = False
-                st.rerun()
-            except Exception as e:
-                st.error(f"Download failed: {e}")
-
-    if st.session_state.show_uploader or not st.session_state.pending_files:
-        st.markdown('<div class="rc-eyebrow">Upload MP4 video(s)</div>', unsafe_allow_html=True)
-        uploads = st.file_uploader(
-            "Upload MP4",
-            type=["mp4"],
-            accept_multiple_files=True,
-            key=f"vid_up_{st.session_state.up_key}",
-            label_visibility="collapsed",
+    if not indexed_docs:
+        st.markdown(
+            f'<div class="hero">'
+            f'<div class="hero-top">'
+            f'<span class="brand"><span class="brand-gem"></span>Video Intelligence</span>'
+            f'<span class="pill indigo">MCP · Hybrid RAG</span>'
+            f'</div>'
+            f'<h1>Search every frame.</h1>'
+            f'<div class="chip-row" style="margin-top:14px">'
+            f'<span class="pill sky">{len(local_videos)} local</span>'
+            f'<span class="pill mint">Audio + Visual</span>'
+            f'<span class="pill">Timestamp citations</span>'
+            f'</div></div>',
+            unsafe_allow_html=True,
         )
-        if uploads:
-            added = []
-            for f in uploads:
-                data = f.read()
-                if not data:
-                    continue
-                if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-                    st.error(f"{f.name} exceeds {MAX_UPLOAD_MB} MB limit.")
-                    continue
-                clean_name = safe_filename(f.name, default="video.mp4")
-                if not clean_name.lower().endswith(".mp4"):
-                    clean_name += ".mp4"
-                dest = safe_resolve_child(VIDEOS_DIR, clean_name)
-                dest.write_bytes(data)
-                if clean_name not in st.session_state.pending_files:
-                    st.session_state.pending_files.append(clean_name)
-                added.append(clean_name)
-            if added:
-                st.session_state.up_key += 1
-                st.session_state.show_uploader = False
-                st.rerun()
+        if status["has_any_key"] == "False":
+            st.info("YouTube URLs with captions work with zero keys. Add GEMINI_API_KEY (free) or GROQ_API_KEY (free) for MP4 analysis & reasoned answers.")
 
-    # Right below the uploader: confirm index now vs add more videos!
-    if st.session_state.pending_files:
-        pending_clean = [n for n in st.session_state.pending_files if (Path(VIDEOS_DIR) / n).exists()]
-        st.session_state.pending_files = pending_clean
-        if pending_clean:
-            label_list = ", ".join(_esc(n) for n in pending_clean)
-            n_cnt = len(pending_clean)
-            st.markdown(
-                f'<div class="rc-prompt">'
-                f'<p class="rc-prompt-title">{n_cnt} video{"s" if n_cnt > 1 else ""} ready to index</p>'
-                f'<p class="rc-prompt-sub">{label_list} — index now to start asking questions, or add more first.</p>'
-                f'</div>',
-                unsafe_allow_html=True,
-            )
-            p1, p2, p3 = st.columns([2, 1.4, 1], vertical_alignment="center")
-            with p1:
-                if st.button(
-                    f"Index {n_cnt} video{'s' if n_cnt > 1 else ''} & ask →",
-                    type="primary",
-                    use_container_width=True,
-                    key="btn_idx_pending",
-                ):
-                    ok, bad = _index_files(pending_clean)
-                    for fname, err in bad:
-                        st.error(f"Failed {fname}: {err}")
-                    if ok:
-                        st.session_state.pending_files = []
-                        st.session_state.show_uploader = True
-                        total_new = sum(x["chunks"] for x in ok)
-                        st.session_state.last_notice = f"Indexed {len(ok)} video(s) · {total_new} chunks ready below."
-                        st.rerun()
-            with p2:
-                if st.button("Add more videos", use_container_width=True, key="btn_add_more"):
-                    st.session_state.show_uploader = True
-                    st.rerun()
-            with p3:
-                if st.button("Clear queue", use_container_width=True, key="btn_clear_pending"):
-                    st.session_state.pending_files = []
-                    st.session_state.show_uploader = True
-                    st.rerun()
+        _render_add_controls(key_prefix="empty")
 
-    # Existing local unindexed videos (compact expandable list if already have indexed videos)
-    remaining = [n for n in unindexed_local if n not in st.session_state.pending_files]
-    if remaining:
-        container = st.expander(f"Unindexed local videos ({len(remaining)})", expanded=not indexed_docs)
-        with container:
+        remaining = [n for n in unindexed_local if n not in st.session_state.pending_files]
+        if remaining:
+            st.markdown('<div class="kicker">Ready to index</div>', unsafe_allow_html=True)
             if len(remaining) > 1:
-                if st.button(f"Index all {len(remaining)} local videos →", type="primary", key="btn_idx_all_local"):
+                if st.button(f"Index all {len(remaining)} videos →", type="primary", key="idx_all_empty"):
                     ok, bad = _index_files(remaining)
-                    for fname, err in bad:
-                        st.error(f"Failed {fname}: {err}")
+                    for fn, err in bad:
+                        st.error(f"Failed {fn}: {err}")
                     if ok:
-                        st.session_state.last_notice = f"Indexed {len(ok)} video(s). Ask below."
+                        st.session_state.last_notice = f"Indexed {len(ok)} video(s)."
                         st.rerun()
             for fname in remaining:
-                p = Path(VIDEOS_DIR) / fname
-                mb = p.stat().st_size / (1024 * 1024)
-                c1, c2, c3 = st.columns([4.2, 1.1, 0.9], vertical_alignment="center")
+                mb = (Path(VIDEOS_DIR) / fname).stat().st_size / (1024 * 1024)
+                c1, c2, c3 = st.columns([4.4, 1.1, 0.9], vertical_alignment="center")
                 with c1:
-                    st.markdown(
-                        f'<div class="rc-file-row">'
-                        f'<span class="rc-fname">{_esc(fname)}</span>'
-                        f'<span class="rc-badge">{mb:.1f} MB</span></div>',
-                        unsafe_allow_html=True,
-                    )
+                    st.markdown(f'<div class="file-row"><span class="fname">{_esc(fname)}</span><span class="pill">{mb:.1f} MB</span></div>', unsafe_allow_html=True)
                 with c2:
-                    if st.button("Index", key=f"idx_one_{fname}", use_container_width=True):
+                    if st.button("Index", key=f"idx_e_{fname}", use_container_width=True):
                         ok, bad = _index_files([fname])
                         for fn, err in bad:
                             st.error(f"Failed {fn}: {err}")
                         if ok:
-                            st.session_state.last_notice = f"Indexed {fname}. Ask below."
+                            st.session_state.last_notice = f"Indexed {fname}."
                             st.rerun()
                 with c3:
-                    if st.button("Delete", key=f"del_one_{fname}", use_container_width=True):
+                    if st.button("Delete", key=f"del_e_{fname}", use_container_width=True):
                         safe_resolve_child(VIDEOS_DIR, fname).unlink(missing_ok=True)
                         st.rerun()
 
     # ══════════════════════════════════════════════════════════════════════════
-    # STEP 2: ASK, SEARCH, CLIPS, NOTES & EXPORTS (appears right below once indexed!)
+    # STATE B: VIDEOS INDEXED -> CLEAN TOOLBAR (NO UPLOADER/+ CLUTTER!) + SEARCH
     # ══════════════════════════════════════════════════════════════════════════
-    if indexed_docs:
+    else:
         doc_names = [d["document_name"] for d in indexed_docs]
+        active_filter = [d for d in (st.session_state.filter_docs or doc_names) if d in doc_names] or doc_names
 
-        # Clean Command Bar
-        st.markdown('<div class="rc-eyebrow">Ask across your videos</div>', unsafe_allow_html=True)
-        q1, q2 = st.columns([4.4, 1.1], vertical_alignment="center")
-        with q1:
-            query = st.text_input(
-                "Ask",
-                placeholder="Ask a question, find a moment, or search exact words...",
-                label_visibility="collapsed",
-                key="search_query",
-            )
-        with q2:
-            ask = st.button("Ask", type="primary", use_container_width=True, key="btn_ask")
+        # Compact Apple-style Top Bar with Popover Icons (Add / Filters / Notes / Manage / Export)
+        st.markdown(
+            f'<div class="compact-bar">'
+            f'<span class="brand"><span class="brand-gem"></span>Video Intelligence</span>'
+            f'<div class="chip-row">'
+            f'<span class="pill mint">{health["total_docs"]} video{"s" if health["total_docs"] > 1 else ""}</span>'
+            f'<span class="pill sky">{health["total_chunks"]} chunks</span>'
+            f'<span class="pill indigo">{"Hybrid RRF" if health["has_vectors"] else "BM25+"}</span>'
+            f'</div></div>',
+            unsafe_allow_html=True,
+        )
 
-        # Compact inline controls (replaces the entire sidebar cleanly!)
-        with st.expander("Filters, settings & manage videos", expanded=False):
-            s1, s2, s3 = st.columns(3)
-            with s1:
-                mode = st.selectbox("Retrieval mode", ["hybrid", "semantic", "lexical"], index=0)
-            with s2:
-                top_k = st.slider("Results (top K)", 3, 20, DEFAULT_TOP_K, 1)
-            with s3:
-                min_score = st.slider("Min score", 0.0, 0.8, DEFAULT_MIN_SCORE, 0.05)
-
-            doc_filter = (
-                st.multiselect("Limit to videos", doc_names, default=doc_names)
-                if len(doc_names) > 1
-                else doc_names
-            )
-
-            m1, m2 = st.columns(2, vertical_alignment="center")
-            with m1:
-                if st.button("Re-embed all chunks", use_container_width=True, key="btn_reembed"):
+        tb1, tb2, tb3, tb4, tb5 = st.columns(5, vertical_alignment="center")
+        with tb1:
+            with st.popover("＋ Add", use_container_width=True):
+                _render_add_controls(key_prefix="pop")
+                if unindexed_local:
+                    st.divider()
+                    st.caption("Unindexed local MP4s")
+                    for fn in unindexed_local:
+                        if st.button(f"Index {fn}", key=f"pop_idx_{fn}", use_container_width=True):
+                            ok, bad = _index_files([fn])
+                            for n, err in bad:
+                                st.error(f"{n}: {err}")
+                            if ok:
+                                st.session_state.last_notice = f"Indexed {fn}."
+                                st.rerun()
+        with tb2:
+            active_badge = f" ({len(active_filter)})" if len(active_filter) < len(doc_names) else ""
+            with st.popover(f"⊞ Filter{active_badge}", use_container_width=True):
+                st.session_state.filter_docs = st.multiselect(
+                    "Videos", doc_names, default=active_filter, key="pop_docs"
+                )
+                st.session_state.filter_mode = st.selectbox(
+                    "Search mode", ["hybrid", "semantic", "lexical"],
+                    index=["hybrid", "semantic", "lexical"].index(st.session_state.filter_mode),
+                )
+                st.session_state.filter_top_k = st.slider("Max clips", 3, 20, int(st.session_state.filter_top_k), 1)
+                st.session_state.filter_min_score = st.slider("Min score", 0.0, 0.8, float(st.session_state.filter_min_score), 0.05)
+        with tb3:
+            with st.popover("✎ Notes", use_container_width=True):
+                with st.form("notes_form", border=False):
+                    nt = st.text_input("Topic", placeholder="Summary, key concepts...", label_visibility="collapsed")
+                    if st.form_submit_button("Generate notes", type="primary", use_container_width=True) and nt.strip():
+                        with st.spinner("Writing structured notes..."):
+                            st.session_state.notes_text = generate_notes(nt.strip(), document_names=active_filter)
+                        st.rerun()
+        with tb4:
+            with st.popover("⚙ Manage", use_container_width=True):
+                for doc in indexed_docs:
+                    mc1, mc2 = st.columns([3, 1.1], vertical_alignment="center")
+                    with mc1:
+                        st.caption(f"**{doc['document_name']}** ({doc['chunks']} chunks · {format_timestamp(doc['duration'])})")
+                    with mc2:
+                        if st.button("Remove", key=f"rm_{doc['document_name']}", use_container_width=True):
+                            delete_document(doc["document_name"])
+                            st.session_state.results = []
+                            st.session_state.answer = ""
+                            st.rerun()
+                st.divider()
+                if st.button("Re-embed all", use_container_width=True, key="pop_reembed"):
                     try:
-                        with st.spinner("Recomputing dense embeddings..."):
-                            res = reembed_index()
-                        st.success(f"Re-embedded {res['chunks']} chunks ({res['embeddings']}).")
+                        with st.spinner("Recomputing vectors..."):
+                            r = reembed_index()
+                        st.success(f"Embedded {r['chunks']} chunks ({r['embeddings']}).")
                         st.rerun()
                     except Exception as e:
-                        st.error(f"Re-embed failed: {e}")
-            with m2:
-                if st.button("Clear entire index", use_container_width=True, key="btn_clear_all"):
+                        st.error(str(e))
+                if st.button("Clear index", use_container_width=True, key="pop_clear"):
                     clear_index()
                     st.session_state.results = []
                     st.session_state.answer = ""
                     st.session_state.history = []
                     st.rerun()
+        with tb5:
+            with st.popover("↓ Export", use_container_width=True):
+                all_chunks = get_all_chunks()
+                if st.session_state.notes_text:
+                    st.download_button("Notes (.md)", st.session_state.notes_text, file_name="video_notes.md", mime="text/markdown", use_container_width=True)
+                if st.session_state.history:
+                    qa_md = "\n\n---\n\n".join(f"### Q: {h['query']}\n\n{h['answer']}" for h in st.session_state.history)
+                    st.download_button("Q&A log (.md)", qa_md, file_name="video_qa.md", mime="text/markdown", use_container_width=True)
+                if all_chunks:
+                    st.download_button("Index (.json)", json.dumps(all_chunks, indent=2), file_name="video_index.json", mime="application/json", use_container_width=True)
+                for i, (_, p) in enumerate((k, v) for k, v in st.session_state.clips.items() if Path(v).exists()):
+                    with open(p, "rb") as f:
+                        st.download_button(f"Clip · {Path(p).name}", f, file_name=Path(p).name, mime="video/mp4", key=f"exp_c_{i}", use_container_width=True)
+                if st.session_state.history and st.button("Clear Q&A history", use_container_width=True, key="pop_clr_hist"):
+                    st.session_state.history = []
+                    st.session_state.results = []
+                    st.session_state.answer = ""
+                    st.session_state.reasoning = ""
+                    st.rerun()
 
-            st.markdown('<div class="rc-eyebrow" style="margin-top:12px">Indexed videos</div>', unsafe_allow_html=True)
-            for doc in indexed_docs:
-                d1, d2 = st.columns([4.5, 1], vertical_alignment="center")
-                with d1:
-                    st.markdown(
-                        f'<div class="rc-file-row">'
-                        f'<span class="rc-fname">{_esc(doc["document_name"])}</span>'
-                        f'<span class="rc-badge ok">{doc["chunks"]} chunks · {format_timestamp(doc["duration"])}</span></div>',
-                        unsafe_allow_html=True,
-                    )
-                with d2:
-                    if st.button("Remove", key=f"rm_idx_{doc['document_name']}", use_container_width=True):
-                        delete_document(doc["document_name"])
-                        st.session_state.results = []
-                        st.session_state.answer = ""
-                        st.rerun()
+        # Enter-key-friendly Search Command Form
+        with st.form("search_form", border=False):
+            q1, q2 = st.columns([4.6, 1.0], vertical_alignment="center")
+            with q1:
+                query = st.text_input(
+                    "Ask",
+                    placeholder="Ask anything — press Enter to search across your videos...",
+                    label_visibility="collapsed",
+                )
+            with q2:
+                submitted = st.form_submit_button("Ask", type="primary", use_container_width=True)
 
-        if ask:
+        if submitted:
             if not query.strip():
                 st.warning("Type a question first.")
             else:
                 try:
-                    with st.spinner("Searching videos and writing answer..."):
-                        hits = retrieve_data(
+                    with st.spinner("Expanding query, searching segments, and reasoning..."):
+                        candidates = retrieve_data(
                             query.strip(),
-                            top_k=top_k,
-                            min_score=min_score,
-                            document_names=doc_filter or None,
-                            mode=mode,
+                            top_k=max(int(st.session_state.filter_top_k), 10),
+                            min_score=float(st.session_state.filter_min_score),
+                            document_names=active_filter,
+                            mode=st.session_state.filter_mode,
+                            expand=True,
                         )
-                        ans, prov = answer_question(query.strip(), hits, history=st.session_state.history)
+                        res = answer_with_reasoning(query.strip(), candidates, history=st.session_state.history)
                     st.session_state.last_query = query.strip()
-                    st.session_state.results = hits
-                    st.session_state.answer = ans
-                    st.session_state.answer_provider = prov
-                    st.session_state.history.append({"query": query.strip(), "answer": ans})
+                    st.session_state.answer = res["answer"]
+                    st.session_state.reasoning = res["reasoning"]
+                    st.session_state.confidence = res["confidence"]
+                    st.session_state.answer_provider = res["provider"]
+                    st.session_state.results = res["chunks"][: int(st.session_state.filter_top_k)]
+                    st.session_state.history.append({"query": query.strip(), "answer": res["answer"]})
                 except Exception as e:
                     st.error(f"Search failed: {e}")
 
+        # Reasoned Answer Card
         if st.session_state.answer:
+            conf = st.session_state.confidence or "medium"
+            conf_cls = "mint" if conf == "high" else "amber" if conf == "medium" else "coral"
             st.markdown(
-                f'<div class="rc-answer-head">'
-                f'<span>Answer</span>'
-                f'<span class="rc-badge coral">{_esc(st.session_state.answer_provider)}</span>'
-                f'</div>',
+                f'<div class="ans-head">'
+                f'<span class="ans-label">Answer</span>'
+                f'<div class="chip-row">'
+                f'<span class="pill {conf_cls}">{conf} confidence</span>'
+                f'<span class="pill sky">{_esc(st.session_state.answer_provider)}</span>'
+                f'</div></div>',
                 unsafe_allow_html=True,
             )
             st.markdown(st.session_state.answer)
+            if st.session_state.reasoning:
+                st.markdown(f'<div class="reason-line"><strong>Reasoning:</strong> {_esc(st.session_state.reasoning)}</div>', unsafe_allow_html=True)
 
+        # Visual Thumbnail Clip Grid (2 columns on desktop!)
         if st.session_state.results:
-            st.markdown('<div class="rc-eyebrow">Matching moments</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="kicker">Relevant moments ({len(st.session_state.results)})</div>', unsafe_allow_html=True)
             render_timeline(st.session_state.results)
+
+            cols = st.columns(2, gap="medium")
             for i, r in enumerate(st.session_state.results):
-                ts = f"{format_timestamp(r['start_time'])}–{format_timestamp(r['end_time'])}"
-                score_pct = min(max(r["score"] * 100, 0), 100)
-                badge_cls = "coral" if r.get("match_type") == "hybrid" else ""
-                body_html = highlight_terms_html(r["text"], st.session_state.last_query)
-                c1, c2 = st.columns([4.2, 1.1], vertical_alignment="center")
-                with c1:
+                ts = f"{format_timestamp(r['start_time'])} – {format_timestamp(r['end_time'])}"
+                pct = min(max(r["score"] * 100, 0), 100)
+                mtype = r.get("match_type", "lexical")
+                bcls = "mint" if mtype == "hybrid" else "sky" if mtype == "semantic" else "amber"
+                thumb = _thumb_html(r["document_name"], r["start_time"], r.get("source_url", ""), ts)
+                body = highlight_terms_html(r["text"][:320], st.session_state.last_query)
+                with cols[i % 2]:
                     st.markdown(
-                        f'<div class="rc-card">'
-                        f'<div class="rc-card-head">'
-                        f'<span class="rc-fname">{_esc(r["document_name"])}</span>'
-                        f'<span class="rc-badge {badge_cls}">{_esc(r.get("match_type", "lexical"))} · {score_pct:.0f}%</span>'
+                        f'<div class="clip-card">'
+                        f'{thumb}'
+                        f'<div class="clip-body">'
+                        f'<div class="clip-top">'
+                        f'<span class="clip-title">{_esc(r["document_name"])}</span>'
+                        f'<span class="pill {bcls}">{_esc(mtype)} · {pct:.0f}%</span>'
                         f'</div>'
-                        f'<div class="rc-seg-meta"><span>Timestamp <b>{ts}</b></span><span>{_esc(r.get("provider", ""))}</span></div>'
-                        f'<p class="rc-body">{body_html}</p>'
-                        f'<div class="rc-bar"><div class="rc-bar-fill" style="width:{score_pct:.1f}%"></div></div>'
-                        f'</div>',
+                        f'<p class="clip-text">{body}{"…" if len(r["text"]) > 320 else ""}</p>'
+                        f'<div class="clip-bar"><div class="clip-bar-fill" style="width:{pct:.1f}%"></div></div>'
+                        f'</div></div>',
                         unsafe_allow_html=True,
                     )
-                with c2:
                     safe_local = None
                     try:
                         cand = safe_resolve_child(VIDEOS_DIR, r["document_name"])
@@ -906,7 +803,7 @@ def main() -> None:
                     except ValueError:
                         pass
                     if safe_local:
-                        if st.button("Cut clip", key=f"clip_{i}", use_container_width=True):
+                        if st.button("▶ Play clip", key=f"clip_{i}", use_container_width=True):
                             try:
                                 with st.spinner("Cutting clip..."):
                                     cp = chunk_video(safe_local.name, r["start_time"], r["end_time"])
@@ -917,61 +814,20 @@ def main() -> None:
                         safe_url = _safe_http_url(r.get("source_url", ""))
                         if safe_url:
                             sep = "&" if "?" in safe_url else "?"
-                            st.link_button("Open at ts", f"{safe_url}{sep}t={int(r['start_time'])}s", use_container_width=True)
-                if f"clip_{i}" in st.session_state.clips and Path(st.session_state.clips[f"clip_{i}"]).exists():
-                    st.video(st.session_state.clips[f"clip_{i}"])
+                            st.link_button("↗ Open at timestamp", f"{safe_url}{sep}t={int(r['start_time'])}s", use_container_width=True)
+                    if f"clip_{i}" in st.session_state.clips and Path(st.session_state.clips[f"clip_{i}"]).exists():
+                        st.video(st.session_state.clips[f"clip_{i}"])
 
-        # Notes + Exports inline (never buried in a hidden sidebar page!)
-        st.markdown('<div class="rc-eyebrow">Study notes</div>', unsafe_allow_html=True)
-        n1, n2 = st.columns([4.4, 1.1], vertical_alignment="center")
-        with n1:
-            topic = st.text_input("Notes topic", placeholder="Generate structured notes for a topic...", label_visibility="collapsed", key="notes_topic")
-        with n2:
-            gen_btn = st.button("Generate", use_container_width=True, key="btn_notes")
-        if gen_btn:
-            if not topic.strip():
-                st.warning("Enter a topic first.")
-            else:
-                try:
-                    with st.spinner("Generating structured notes..."):
-                        st.session_state.notes_text = generate_notes(topic.strip(), document_names=doc_filter or None)
-                except Exception as e:
-                    st.error(f"Notes failed: {e}")
         if st.session_state.notes_text:
-            st.markdown(st.session_state.notes_text)
+            with st.expander("Study notes", expanded=True):
+                st.markdown(st.session_state.notes_text)
 
-        # Inline Exports bar
-        clips_ok = [(k, p) for k, p in st.session_state.clips.items() if Path(p).exists()]
-        all_chunks = get_all_chunks()
-        if clips_ok or st.session_state.notes_text or st.session_state.history or all_chunks:
-            with st.expander("Exports & history", expanded=bool(clips_ok or st.session_state.notes_text)):
-                e1, e2, e3 = st.columns(3)
-                with e1:
-                    if st.session_state.notes_text:
-                        st.download_button("Notes (.md)", st.session_state.notes_text, file_name="video_notes.md", mime="text/markdown", use_container_width=True)
-                with e2:
-                    if st.session_state.history:
-                        qa_md = "\n\n---\n\n".join(f"### Q: {h['query']}\n\n{h['answer']}" for h in st.session_state.history)
-                        st.download_button("Q&A log (.md)", qa_md, file_name="video_qa_history.md", mime="text/markdown", use_container_width=True)
-                with e3:
-                    if all_chunks:
-                        st.download_button("Index (.json)", json.dumps(all_chunks, indent=2), file_name="video_index.json", mime="application/json", use_container_width=True)
-                for i, (_, p) in enumerate(clips_ok):
-                    with open(p, "rb") as f:
-                        st.download_button(f"Clip · {Path(p).name}", f, file_name=Path(p).name, mime="video/mp4", key=f"dl_{i}")
-                if st.session_state.history:
-                    if st.button("Clear Q&A history", key="btn_clear_hist"):
-                        st.session_state.history = []
-                        st.session_state.results = []
-                        st.session_state.answer = ""
-                        st.rerun()
-
-    # ── Raycast Monospace Runtime Footer (replaces sidebar Runtime card!) ─────
+    # ── Runtime Footer ─────────────────────────────────────────────────────────
     st.markdown(
-        f'<div class="rc-footer">'
-        f'<span>Video <b>{_esc(status["video"])}</b></span><span class="rc-pipe">|</span>'
-        f'<span>Embed <b>{_esc(status["embeddings"])}</b></span><span class="rc-pipe">|</span>'
-        f'<span>LLM <b>{_esc(status["llm"])}</b></span><span class="rc-pipe">|</span>'
+        f'<div class="foot">'
+        f'<span>Video <b>{_esc(status["video"])}</b></span><span class="sep">|</span>'
+        f'<span>Embed <b>{_esc(status["embeddings"])}</b></span><span class="sep">|</span>'
+        f'<span>LLM <b>{_esc(status["llm"])}</b></span><span class="sep">|</span>'
         f'<span>Index <b>{_esc(health["embed_model"])}</b></span>'
         f'</div>',
         unsafe_allow_html=True,
