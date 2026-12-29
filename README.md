@@ -1,14 +1,14 @@
 ---
-title: ARCHIVE — Video Intelligence
+title: Video Intelligence — MCP RAG
 emoji: 🎥
-colorFrom: green
+colorFrom: red
 colorTo: gray
 sdk: docker
 app_port: 8501
 pinned: false
 ---
 
-# ARCHIVE — Ragie-Free Hybrid Video RAG & MCP Platform
+# Video Intelligence — Ragie-Free Hybrid Video RAG & MCP Platform
 
 Multimodal video search, timestamped Q&A, clip cutting, and structured note generation — **zero Ragie dependency**.
 

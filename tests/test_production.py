@@ -1,4 +1,4 @@
-"""Production test suite & retrieval benchmark for ARCHIVE Video RAG."""
+"""Production test suite & retrieval benchmark for Video Intelligence RAG."""
 
 import pathlib
 import sys

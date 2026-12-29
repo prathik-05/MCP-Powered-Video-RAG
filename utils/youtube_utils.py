@@ -39,7 +39,7 @@ def fetch_youtube_title(video_id: str) -> str | None:
         target = quote(f"https://www.youtube.com/watch?v={video_id}", safe="")
         req = Request(
             f"https://www.youtube.com/oembed?url={target}&format=json",
-            headers={"User-Agent": "archive-video-rag/1.0"},
+            headers={"User-Agent": "video-intelligence-rag/1.0"},
         )
         with urlopen(req, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
