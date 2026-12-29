@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+videos/
+video_chunks/
+notes/
+*.mp4
+*.ipynb

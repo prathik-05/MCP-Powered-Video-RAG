@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 from pathlib import Path
 import json
@@ -288,6 +289,9 @@ page = st.sidebar.radio(
         "Downloads"
     ]
 )
+
+if not os.getenv("RAGIE_API_KEY"):
+    st.warning("RAGIE_API_KEY is not configured. Set it in Space Secrets (or .env) to enable video ingestion and semantic retrieval.")
 
 # ------------------------------------------------
 # PAGE — UPLOAD

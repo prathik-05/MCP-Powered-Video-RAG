@@ -14,7 +14,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 ragie = Ragie(
-    auth=os.getenv("RAGIE_API_KEY")
+    auth=os.getenv("RAGIE_API_KEY") or ""
 )
 
 

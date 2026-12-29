@@ -1,3 +1,12 @@
+---
+title: MCP Video Intelligence
+emoji: 🎥
+colorFrom: blue
+colorTo: cyan
+sdk: docker
+app_port: 8501
+pinned: false
+---
 # 🎥 MCP-Powered Video Intelligence Platform
 
 An AI-powered multimodal video understanding system built using MCP (Model Context Protocol), Retrieval-Augmented Generation (RAG), semantic retrieval, conversational memory, and intelligent clip generation.

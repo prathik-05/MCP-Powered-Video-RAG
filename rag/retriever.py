@@ -6,6 +6,11 @@ import logging
 from dotenv import load_dotenv
 from ragie import Ragie
 
+from config import (
+    DEFAULT_TOP_K,
+    DEFAULT_MIN_SCORE
+)
+
 load_dotenv()
 
 logging.basicConfig(level=logging.INFO)
@@ -13,7 +18,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 ragie = Ragie(
-    auth=os.getenv("RAGIE_API_KEY")
+    auth=os.getenv("RAGIE_API_KEY") or ""
 )
 
 
@@ -24,8 +29,8 @@ def expand_query(query):
 
 def retrieve_data(
         query,
-        top_k=10,
-        min_score=0.16,
+        top_k=DEFAULT_TOP_K,
+        min_score=DEFAULT_MIN_SCORE,
         document_names=None
 ):
 

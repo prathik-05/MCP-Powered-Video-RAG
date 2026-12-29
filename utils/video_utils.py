@@ -1,8 +1,14 @@
 import logging
 from pathlib import Path
-from pathlib import Path
 
-from moviepy.editor import VideoFileClip
+try:
+    # MoviePy 2.x API
+    from moviepy import VideoFileClip
+    _MOVIEPY_V2 = True
+except ImportError:
+    # MoviePy 1.x fallback
+    from moviepy.editor import VideoFileClip
+    _MOVIEPY_V2 = False
 
 from config import (
     VIDEOS_DIR,
@@ -52,10 +58,16 @@ def chunk_video(
             end_time + padding
         )
 
-        clip = video.subclip(
-            start_time,
-            end_time
-        )
+        if _MOVIEPY_V2:
+            clip = video.subclipped(
+                start_time,
+                end_time
+            )
+        else:
+            clip = video.subclip(
+                start_time,
+                end_time
+            )
 
         clip.write_videofile(
             str(output_path),
