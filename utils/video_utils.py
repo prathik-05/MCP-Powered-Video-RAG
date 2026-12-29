@@ -17,26 +17,42 @@ from config import CHUNKS_DIR, INDEX_DIR, VIDEO_PADDING, VIDEOS_DIR, safe_filena
 logger = logging.getLogger(__name__)
 
 
+def _run_thumb_ffmpeg(cmd: list[str], out_path: Path) -> bool:
+    try:
+        res = subprocess.run(cmd, capture_output=True, timeout=12)
+        return res.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
 def extract_thumbnail(document_name: str, timestamp: float, directory: str = VIDEOS_DIR) -> str | None:
-    """Extract and cache a crisp 320px-wide JPEG frame thumbnail via ffmpeg for instant clip preview."""
+    """Extract and cache a crisp 480px-wide JPEG frame thumbnail via ffmpeg with keyframe-safe fallbacks."""
     try:
         video_path = safe_resolve_child(directory, document_name)
         if not video_path.exists():
             return None
         thumb_dir = Path(INDEX_DIR) / "thumbs"
         thumb_dir.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha1(f"{video_path.name}:{int(timestamp)}".encode("utf-8")).hexdigest()[:16]
+        t = max(0.0, float(timestamp))
+        key = hashlib.sha1(f"{video_path.name}:{int(t)}:480".encode("utf-8")).hexdigest()[:16]
         thumb_path = thumb_dir / f"{key}.jpg"
         if thumb_path.exists() and thumb_path.stat().st_size > 0:
             return str(thumb_path)
-        cmd = [
-            "ffmpeg", "-y", "-ss", str(max(0.0, float(timestamp))),
-            "-i", str(video_path), "-frames:v", "1", "-vf", "scale=320:-1",
-            "-q:v", "4", str(thumb_path),
+
+        base_out = ["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4", str(thumb_path)]
+        attempts = [
+            # 1. Fast keyframe seek
+            ["ffmpeg", "-y", "-ss", f"{t:.2f}", "-i", str(video_path), *base_out],
+            # 2. Accurate decode seek (fixes late-GOP / past-last-keyframe timestamps)
+            ["ffmpeg", "-y", "-i", str(video_path), "-ss", f"{t:.2f}", *base_out],
+            # 3. Slight nudge earlier if timestamp is right at EOF
+            ["ffmpeg", "-y", "-ss", f"{max(0.0, t - 2.0):.2f}", "-i", str(video_path), *base_out],
+            # 4. Last frame fallback if timestamp exceeded actual video duration
+            ["ffmpeg", "-y", "-sseof", "-1", "-i", str(video_path), *base_out],
         ]
-        res = subprocess.run(cmd, capture_output=True, timeout=12)
-        if res.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
-            return str(thumb_path)
+        for cmd in attempts:
+            if _run_thumb_ffmpeg(cmd, thumb_path):
+                return str(thumb_path)
     except Exception as e:
         logger.debug(f"Thumbnail extraction skipped for {document_name}@{timestamp}: {e}")
     return None

@@ -22,8 +22,31 @@ def _cached_query_embedding(query: str) -> tuple[tuple[float, ...] | None, str]:
     return None, model
 
 
-def _expand_queries(query: str) -> list[str]:
-    """Expand user question into 2-3 focused search phrases (catches synonyms & visual descriptions)."""
+def _extract_json(raw: str, expect: type):
+    """Extract the first valid JSON object/array even if wrapped in fences or prose."""
+    text = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, expect):
+            return parsed
+    except Exception:
+        pass
+    opener, closer = ("[", "]") if expect is list else ("{", "}")
+    start = text.find(opener)
+    end = text.rfind(closer)
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, expect):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+@lru_cache(maxsize=64)
+def _expand_queries_cached(query: str) -> tuple[str, ...]:
+    """Expand user question into 2-3 focused search phrases (cached to avoid redundant LLM calls)."""
     system = (
         "Generate 2 to 3 short, concrete search queries (3-6 words each) to find relevant moments in a video "
         "transcript and visual scene descriptions. Include synonyms and visual action words. "
@@ -31,16 +54,16 @@ def _expand_queries(query: str) -> list[str]:
     )
     raw, prov = generate_text(system, f"User question: {query}", temperature=0.1)
     if not raw or prov == "extractive":
-        return [query]
-    try:
-        cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-        arr = json.loads(cleaned)
-        if isinstance(arr, list):
-            extras = [str(x).strip() for x in arr if str(x).strip()][:3]
-            return [query] + [e for e in extras if e.lower() != query.lower()]
-    except Exception:
-        pass
-    return [query]
+        return (query,)
+    arr = _extract_json(raw, list)
+    if arr:
+        extras = [str(x).strip() for x in arr if str(x).strip()][:3]
+        return tuple([query] + [e for e in extras if e.lower() != query.lower()])
+    return (query,)
+
+
+def _expand_queries(query: str) -> list[str]:
+    return list(_expand_queries_cached(query.strip()))
 
 
 def highlight_terms_html(text: str, query: str) -> str:
@@ -145,29 +168,30 @@ def answer_with_reasoning(
     raw, provider = generate_text(system, user, temperature=0.1)
 
     if raw and provider != "extractive":
-        try:
-            cleaned = re.sub(r"^```(?:json)?|```$", "", raw.strip(), flags=re.MULTILINE).strip()
-            data = json.loads(cleaned)
-            idxs = [int(i) for i in data.get("relevant_indices", []) if 1 <= int(i) <= len(chunks)]
-            selected = [chunks[i - 1] for i in dict.fromkeys(idxs)] if idxs else chunks
-            conf = str(data.get("confidence", "medium")).lower()
-            if conf not in ("high", "medium", "low"):
-                conf = "medium"
-            return {
-                "answer": str(data.get("answer", "")).strip() or "No direct answer found in the indexed segments.",
-                "reasoning": str(data.get("reasoning", "")).strip(),
-                "confidence": conf,
-                "provider": provider,
-                "chunks": selected,
-            }
-        except Exception:
-            return {
-                "answer": raw.strip(),
-                "reasoning": "Synthesized directly from the top retrieved segments.",
-                "confidence": "medium",
-                "provider": provider,
-                "chunks": chunks,
-            }
+        data = _extract_json(raw, dict)
+        if data is not None:
+            try:
+                idxs = [int(i) for i in data.get("relevant_indices", []) if 1 <= int(i) <= len(chunks)]
+                selected = [chunks[i - 1] for i in dict.fromkeys(idxs)] if idxs else chunks
+                conf = str(data.get("confidence", "medium")).lower()
+                if conf not in ("high", "medium", "low"):
+                    conf = "medium"
+                return {
+                    "answer": str(data.get("answer", "")).strip() or "No direct answer found in the indexed segments.",
+                    "reasoning": str(data.get("reasoning", "")).strip(),
+                    "confidence": conf,
+                    "provider": provider,
+                    "chunks": selected,
+                }
+            except Exception:
+                pass
+        return {
+            "answer": raw.strip(),
+            "reasoning": "Synthesized directly from the top retrieved segments.",
+            "confidence": "medium",
+            "provider": provider,
+            "chunks": chunks,
+        }
 
     bullets = [
         f"- **{c['document_name']} [{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}]** ({c.get('match_type', 'lexical')}): {c['text'][:240]}"

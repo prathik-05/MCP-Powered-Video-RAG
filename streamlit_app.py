@@ -1037,6 +1037,17 @@ def main() -> None:
                         _run_search(pq, active_filter)
                         st.rerun()
 
+            if st.session_state.history:
+                recent_qs = list(dict.fromkeys(h["query"] for h in reversed(st.session_state.history)))[:3]
+                st.markdown('<div class="kicker">Recent searches</div>', unsafe_allow_html=True)
+                rcols = st.columns(len(recent_qs), gap="small")
+                for ri, rq in enumerate(recent_qs):
+                    with rcols[ri]:
+                        short_rq = rq if len(rq) <= 34 else rq[:31].rstrip() + "…"
+                        if st.button(f"↺  {short_rq}", key=f"rq_{ri}", use_container_width=True):
+                            _run_search(rq, active_filter)
+                            st.rerun()
+
             all_chunks_view = get_all_chunks()
             st.markdown(
                 f'<div class="kbd-eyebrow"><span class="kicker">Indexed library</span>'
@@ -1144,9 +1155,10 @@ def main() -> None:
                 st.markdown(st.session_state.notes_text)
 
     # ── Runtime Footer ─────────────────────────────────────────────────────────
+    v_short = status["video"].split(" (")[0]
     st.markdown(
         f'<div class="foot">'
-        f'<span>Video <b>{_esc(status["video"])}</b></span><span class="sep">|</span>'
+        f'<span>Video <b>{_esc(v_short)}</b></span><span class="sep">|</span>'
         f'<span>Embed <b>{_esc(status["embeddings"])}</b></span><span class="sep">|</span>'
         f'<span>LLM <b>{_esc(status["llm"])}</b></span><span class="sep">|</span>'
         f'<span>Index <b>{_esc(health["embed_model"])}</b></span>'
