@@ -266,7 +266,13 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:chec
 section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) p {
   color: var(--white) !important;
 }
-section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-child { display: none !important; }
+section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"]),
+section[data-testid="stSidebar"] div[data-testid="stRadio"] label > span:not(:has([data-testid="stMarkdownContainer"])):not([data-testid="stMarkdownContainer"]) {
+  display: none !important;
+}
+section[data-testid="stSidebar"] div[data-testid="stRadio"] label {
+  gap: 0 !important;
+}
 
 /* Backend status card (key-shadow) */
 .rc-status {
