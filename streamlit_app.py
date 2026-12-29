@@ -502,26 +502,6 @@ mark.qhl {
 }
 .lib-stats { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .lib-desc { font: 400 13px/1.5 var(--sans); color: var(--ash); margin: 0; }
-.story-card {
-  background: var(--card);
-  box-shadow: var(--key-edge);
-  border-radius: 12px;
-  overflow: hidden;
-  margin-bottom: 12px;
-  transition: box-shadow 160ms var(--ease);
-  animation: rise 240ms var(--ease);
-}
-.story-card:hover { box-shadow: var(--key-shadow); }
-.story-body { padding: 10px 12px 12px; }
-.story-text {
-  font: 400 12px/1.45 var(--sans);
-  color: var(--ash);
-  margin: 0;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
 .kbd-eyebrow {
   display: flex;
   justify-content: space-between;
@@ -1085,27 +1065,6 @@ def main() -> None:
                     f'</div></div>',
                     unsafe_allow_html=True,
                 )
-
-            if all_chunks_view:
-                preview_chunks = all_chunks_view[:6]
-                st.markdown(
-                    f'<div class="kbd-eyebrow"><span class="kicker">Storyboard preview</span>'
-                    f'<span class="pill">{len(preview_chunks)} of {len(all_chunks_view)} scenes</span></div>',
-                    unsafe_allow_html=True,
-                )
-                scols = st.columns(3, gap="small")
-                for si, ch in enumerate(preview_chunks):
-                    ts_lbl = f"{format_timestamp(ch['start_time'])} – {format_timestamp(ch['end_time'])}"
-                    sthumb = _thumb_html(ch["document_name"], ch["start_time"], ch.get("source_url", ""), ts_lbl)
-                    with scols[si % 3]:
-                        st.markdown(
-                            f'<div class="story-card">'
-                            f'{sthumb}'
-                            f'<div class="story-body">'
-                            f'<p class="story-text">{_esc(ch.get("text", ""))}</p>'
-                            f'</div></div>',
-                            unsafe_allow_html=True,
-                        )
         else:
             if st.button("← Overview", key="back_overview"):
                 st.session_state.answer = ""
