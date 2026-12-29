@@ -10,6 +10,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from config import WHISPER_CHUNK_SEC
+
 load_dotenv()
 logger = logging.getLogger(__name__)
 
@@ -18,7 +20,6 @@ def _get_secret(name: str) -> str:
     val = os.getenv(name, "").strip()
     if val:
         return val
-    # Streamlit Cloud exposes secrets via st.secrets
     try:
         import streamlit as st
         if name in st.secrets:
@@ -39,16 +40,16 @@ def get_api_keys() -> dict[str, str]:
 def get_provider_status() -> dict[str, str]:
     keys = get_api_keys()
     if keys["gemini"]:
-        video = "Gemini 2.5 Flash (audio + visual)"
+        video = "Gemini 2.5 Flash (audio+visual)"
     elif keys["groq"]:
-        video = "Groq Whisper large-v3-turbo (audio)"
+        video = "Groq Whisper v3-turbo"
     elif keys["openai"]:
-        video = "OpenAI Whisper (audio)"
+        video = "OpenAI Whisper-1"
     else:
-        video = "YouTube captions only (no key)"
+        video = "YouTube captions only"
 
     if keys["gemini"]:
-        embed = "Gemini embeddings"
+        embed = "Gemini embed-001"
     elif keys["openai"]:
         embed = "OpenAI embed-3-small"
     else:
@@ -66,59 +67,103 @@ def get_provider_status() -> dict[str, str]:
     return {"video": video, "embeddings": embed, "llm": llm, "has_any_key": str(any(keys.values()))}
 
 
-def _extract_audio_mp3(video_path: Path) -> Path:
-    """Compress video audio to lightweight 16kHz mono MP3 for fast Whisper uploads."""
-    tmp = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
-    tmp.close()
+def _retry(fn, attempts: int = 2, base_delay: float = 1.5):
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except Exception as e:
+            last_err = e
+            msg = str(e).lower()
+            transient = any(tok in msg for tok in ("429", "rate", "timeout", "temporar", "503", "502", "connection"))
+            if not transient or attempt == attempts - 1:
+                raise
+            time.sleep(base_delay * (2 ** attempt))
+    raise last_err  # pragma: no cover
+
+
+def _extract_audio_slices(video_path: Path, slice_sec: int = WHISPER_CHUNK_SEC) -> list[tuple[Path, float]]:
+    """Extract 16kHz mono 32k MP3 audio split into bounded slices (handles hour-long videos under 25 MB)."""
+    out_dir = Path(tempfile.mkdtemp(prefix="vrag_audio_"))
+    pattern = str(out_dir / "part_%03d.mp3")
     cmd = [
         "ffmpeg", "-y", "-i", str(video_path),
         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k",
-        tmp.name,
+        "-f", "segment", "-segment_time", str(slice_sec), "-reset_timestamps", "1",
+        pattern,
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        Path(tmp.name).unlink(missing_ok=True)
+        for p in out_dir.glob("*"):
+            p.unlink(missing_ok=True)
+        out_dir.rmdir()
         raise RuntimeError(f"ffmpeg audio extraction failed: {res.stderr[-300:]}")
-    return Path(tmp.name)
+
+    parts = sorted(out_dir.glob("part_*.mp3"))
+    if not parts:
+        out_dir.rmdir()
+        raise RuntimeError("No audio track found in video.")
+    return [(p, idx * float(slice_sec)) for idx, p in enumerate(parts)]
+
+
+def _cleanup_slices(slices: list[tuple[Path, float]]) -> None:
+    dirs = set()
+    for p, _ in slices:
+        dirs.add(p.parent)
+        p.unlink(missing_ok=True)
+    for d in dirs:
+        try:
+            d.rmdir()
+        except OSError:
+            pass
 
 
 def _transcribe_with_whisper(video_path: Path, provider: str, api_key: str) -> list[dict]:
     from openai import OpenAI
 
-    audio_path = _extract_audio_mp3(video_path)
+    kwargs = {"api_key": api_key}
+    model = "whisper-1"
+    if provider == "groq":
+        kwargs["base_url"] = "https://api.groq.com/openai/v1"
+        model = "whisper-large-v3-turbo"
+    client = OpenAI(**kwargs)
+
+    slices = _extract_audio_slices(video_path)
+    out: list[dict] = []
     try:
-        kwargs = {"api_key": api_key}
-        model = "whisper-1"
-        if provider == "groq":
-            kwargs["base_url"] = "https://api.groq.com/openai/v1"
-            model = "whisper-large-v3-turbo"
-        client = OpenAI(**kwargs)
-        with open(audio_path, "rb") as f:
-            resp = client.audio.transcriptions.create(
-                model=model,
-                file=f,
-                response_format="verbose_json",
-                timestamp_granularities=["segment"],
-            )
-        segs = getattr(resp, "segments", None) or []
-        out = []
-        for s in segs:
-            text = (s.get("text") if isinstance(s, dict) else getattr(s, "text", "")).strip()
-            start = float(s.get("start") if isinstance(s, dict) else getattr(s, "start", 0.0))
-            end = float(s.get("end") if isinstance(s, dict) else getattr(s, "end", start + 5.0))
-            if text:
-                out.append({"start_time": start, "end_time": max(end, start + 0.5), "text": text})
-        if not out:
-            full = (getattr(resp, "text", "") or "").strip()
-            if full:
-                out.append({"start_time": 0.0, "end_time": 30.0, "text": full})
+        for audio_path, offset_sec in slices:
+            if audio_path.stat().st_size == 0:
+                continue
+
+            def _call(path=audio_path):
+                with open(path, "rb") as f:
+                    return client.audio.transcriptions.create(
+                        model=model,
+                        file=f,
+                        response_format="verbose_json",
+                        timestamp_granularities=["segment"],
+                    )
+
+            resp = _retry(_call)
+            segs = getattr(resp, "segments", None) or []
+            slice_added = 0
+            for s in segs:
+                text = (s.get("text") if isinstance(s, dict) else getattr(s, "text", "")).strip()
+                start = offset_sec + float(s.get("start") if isinstance(s, dict) else getattr(s, "start", 0.0))
+                end = offset_sec + float(s.get("end") if isinstance(s, dict) else getattr(s, "end", start - offset_sec + 5.0))
+                if text:
+                    out.append({"start_time": start, "end_time": max(end, start + 0.5), "text": text})
+                    slice_added += 1
+            if slice_added == 0:
+                full = (getattr(resp, "text", "") or "").strip()
+                if full:
+                    out.append({"start_time": offset_sec, "end_time": offset_sec + 30.0, "text": full})
         return out
     finally:
-        audio_path.unlink(missing_ok=True)
+        _cleanup_slices(slices)
 
 
 def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
-    """Native multimodal video+audio segmentation via Gemini 2.5 Flash."""
     from google import genai
     from google.genai import types
 
@@ -135,26 +180,27 @@ def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
             raise RuntimeError("Gemini failed to process video file.")
 
         prompt = (
-            "Break this video into chronological timestamped segments (about 15 to 45 seconds each). "
-            "For each segment, include BOTH what is spoken (transcript summary/key quotes) AND important "
-            "visual details (slides, code, text on screen, actions, objects, scene changes). "
+            "Break this video into chronological timestamped segments (15 to 45 seconds each). "
+            "Include BOTH spoken content (transcript/key quotes) AND visual details "
+            "(slides, code, text on screen, actions, objects, scene changes). "
             "Return ONLY a JSON array of objects with keys: "
             '"start_time" (number, seconds), "end_time" (number, seconds), "text" (string).'
         )
-        resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[uploaded, prompt],
-            config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+        resp = _retry(
+            lambda: client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[uploaded, prompt],
+                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+            )
         )
-        raw = (resp.text or "[]").strip()
-        data = json.loads(raw)
+        data = json.loads((resp.text or "[]").strip())
         segments = []
         for item in data:
             txt = str(item.get("text", "")).strip()
-            start = float(item.get("start_time", 0.0))
-            end = float(item.get("end_time", start + 15.0))
+            start = max(0.0, float(item.get("start_time", 0.0)))
+            end = max(float(item.get("end_time", start + 15.0)), start + 1.0)
             if txt:
-                segments.append({"start_time": max(0.0, start), "end_time": max(end, start + 1.0), "text": txt})
+                segments.append({"start_time": start, "end_time": end, "text": txt})
         return segments
     finally:
         try:
@@ -164,7 +210,6 @@ def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
 
 
 def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
-    """Return (timestamped_segments, provider_used) with clean automatic fallback."""
     keys = get_api_keys()
     errors = []
 
@@ -197,14 +242,13 @@ def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
 
     if not errors:
         raise RuntimeError(
-            "No video API key configured. Set GEMINI_API_KEY (recommended, free tier), "
-            "GROQ_API_KEY, or OPENAI_API_KEY — or paste a YouTube URL to use captions with zero keys."
+            "No video API key configured. Add GEMINI_API_KEY (free tier), GROQ_API_KEY, "
+            "or OPENAI_API_KEY — or paste a YouTube URL to use captions with zero keys."
         )
     raise RuntimeError("All video analysis providers failed: " + " | ".join(errors))
 
 
 def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
-    """Compute dense embeddings via Gemini or OpenAI; return (None, 'bm25-only') if unavailable."""
     if not texts:
         return None, "none"
     keys = get_api_keys()
@@ -218,7 +262,7 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
                     vectors = []
                     for i in range(0, len(texts), 64):
                         batch = texts[i : i + 64]
-                        res = client.models.embed_content(model=model, contents=batch)
+                        res = _retry(lambda b=batch, m=model: client.models.embed_content(model=m, contents=b))
                         vectors.extend([list(e.values) for e in res.embeddings])
                     return vectors, model
                 except Exception:
@@ -233,7 +277,7 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
             vectors = []
             for i in range(0, len(texts), 100):
                 batch = texts[i : i + 100]
-                res = client.embeddings.create(model="text-embedding-3-small", input=batch)
+                res = _retry(lambda b=batch: client.embeddings.create(model="text-embedding-3-small", input=b))
                 vectors.extend([d.embedding for d in res.data])
             return vectors, "text-embedding-3-small"
         except Exception as e:
@@ -243,7 +287,6 @@ def embed_texts(texts: list[str]) -> tuple[list[list[float]] | None, str]:
 
 
 def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2) -> tuple[str | None, str]:
-    """Generate grounded text via Gemini, Groq, or OpenAI. Returns (None, 'extractive') if no key."""
     keys = get_api_keys()
 
     if keys["gemini"]:
@@ -251,13 +294,15 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
             from google import genai
             from google.genai import types
             client = genai.Client(api_key=keys["gemini"])
-            resp = client.models.generate_content(
-                model="gemini-2.5-flash",
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=temperature,
-                ),
+            resp = _retry(
+                lambda: client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=temperature,
+                    ),
+                )
             )
             if resp.text:
                 return resp.text.strip(), "gemini-2.5-flash"
@@ -268,13 +313,15 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
         try:
             from openai import OpenAI
             client = OpenAI(api_key=keys["groq"], base_url="https://api.groq.com/openai/v1")
-            resp = client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=temperature,
+            resp = _retry(
+                lambda: client.chat.completions.create(
+                    model="llama-3.3-70b-versatile",
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=temperature,
+                )
             )
             return resp.choices[0].message.content.strip(), "groq-llama-3.3-70b"
         except Exception as e:
@@ -284,13 +331,15 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
         try:
             from openai import OpenAI
             client = OpenAI(api_key=keys["openai"])
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=temperature,
+            resp = _retry(
+                lambda: client.chat.completions.create(
+                    model="gpt-4o-mini",
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    temperature=temperature,
+                )
             )
             return resp.choices[0].message.content.strip(), "openai-gpt-4o-mini"
         except Exception as e:

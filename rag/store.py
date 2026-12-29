@@ -1,8 +1,11 @@
-"""Lightweight local hybrid store: Okapi BM25 + dense numpy cosine + Reciprocal Rank Fusion (RRF)."""
+"""Atomic, cached local hybrid store: Okapi BM25 (stop-words + phrase boost) + cosine + RRF."""
 
 import json
 import math
+import os
 import re
+import tempfile
+import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,49 +16,120 @@ from config import INDEX_DIR
 
 _CHUNKS_FILE = Path(INDEX_DIR) / "chunks.json"
 _EMBED_FILE = Path(INDEX_DIR) / "embeddings.npz"
+_LOCK = threading.RLock()
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
+_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "has",
+    "have", "in", "is", "it", "its", "of", "on", "or", "that", "the", "this", "to",
+    "was", "were", "will", "with", "what", "when", "where", "which", "who", "how",
+})
 
-def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+# In-process mtime-keyed cache avoids re-parsing JSON / decompressing NPZ on every query
+_CACHE: dict = {"sig": None, "chunks": [], "tokens": [], "vecs": None, "model": "none"}
 
 
-def _load_chunks() -> list[dict]:
-    if not _CHUNKS_FILE.exists():
-        return []
+def tokenize(text: str, drop_stopwords: bool = True) -> list[str]:
+    toks = _TOKEN_RE.findall(text.lower())
+    if not drop_stopwords:
+        return toks
+    filtered = [t for t in toks if t not in _STOP_WORDS and len(t) > 1]
+    return filtered or toks
+
+
+def _file_sig() -> tuple:
+    cs = _CHUNKS_FILE.stat() if _CHUNKS_FILE.exists() else None
+    es = _EMBED_FILE.stat() if _EMBED_FILE.exists() else None
+    return (
+        str(_CHUNKS_FILE),
+        cs.st_mtime_ns if cs else 0,
+        cs.st_size if cs else 0,
+        str(_EMBED_FILE),
+        es.st_mtime_ns if es else 0,
+        es.st_size if es else 0,
+    )
+
+
+def _load_state() -> tuple[list[dict], list[list[str]], np.ndarray | None, str]:
+    with _LOCK:
+        sig = _file_sig()
+        if _CACHE["sig"] == sig:
+            return _CACHE["chunks"], _CACHE["tokens"], _CACHE["vecs"], _CACHE["model"]
+
+        chunks: list[dict] = []
+        if _CHUNKS_FILE.exists():
+            try:
+                chunks = json.loads(_CHUNKS_FILE.read_text(encoding="utf-8"))
+            except Exception:
+                chunks = []
+
+        vecs: np.ndarray | None = None
+        model = "none"
+        if _EMBED_FILE.exists():
+            try:
+                with np.load(_EMBED_FILE, allow_pickle=False) as data:
+                    model = str(data["model"][0]) if "model" in data else "unknown"
+                    vecs = data["vectors"].astype(np.float32)
+            except Exception:
+                vecs, model = None, "none"
+
+        tokens = [tokenize(c.get("text", "")) for c in chunks]
+        _CACHE.update({"sig": sig, "chunks": chunks, "tokens": tokens, "vecs": vecs, "model": model})
+        return chunks, tokens, vecs, model
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=target.name + ".", suffix=".tmp")
     try:
-        return json.loads(_CHUNKS_FILE.read_text(encoding="utf-8"))
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, target)
     except Exception:
-        return []
-
-
-def _load_embeddings() -> tuple[np.ndarray | None, str]:
-    if not _EMBED_FILE.exists():
-        return None, "none"
-    try:
-        data = np.load(_EMBED_FILE, allow_pickle=False)
-        model = str(data["model"][0]) if "model" in data else "unknown"
-        return data["vectors"].astype(np.float32), model
-    except Exception:
-        return None, "none"
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
 
 
 def _save(chunks: list[dict], vectors: np.ndarray | None, embed_model: str) -> None:
-    Path(INDEX_DIR).mkdir(parents=True, exist_ok=True)
-    _CHUNKS_FILE.write_text(json.dumps(chunks, indent=2, ensure_ascii=False), encoding="utf-8")
-    if vectors is not None and len(vectors) == len(chunks) and len(chunks) > 0:
-        np.savez_compressed(_EMBED_FILE, vectors=vectors.astype(np.float32), model=np.array([embed_model]))
-    elif _EMBED_FILE.exists():
-        _EMBED_FILE.unlink(missing_ok=True)
+    with _LOCK:
+        chunks_bytes = json.dumps(chunks, indent=2, ensure_ascii=False).encode("utf-8")
+        _atomic_write_bytes(_CHUNKS_FILE, chunks_bytes)
+        if vectors is not None and len(vectors) == len(chunks) and len(chunks) > 0:
+            tmp_npz = _EMBED_FILE.parent / f".{_EMBED_FILE.name}.{os.getpid()}.tmp.npz"
+            try:
+                np.savez_compressed(tmp_npz, vectors=vectors.astype(np.float32), model=np.array([embed_model]))
+                os.replace(tmp_npz, _EMBED_FILE)
+            except Exception:
+                tmp_npz.unlink(missing_ok=True)
+                raise
+        elif _EMBED_FILE.exists():
+            _EMBED_FILE.unlink(missing_ok=True)
+        _CACHE["sig"] = None
 
 
 def clear_index() -> None:
-    _CHUNKS_FILE.unlink(missing_ok=True)
-    _EMBED_FILE.unlink(missing_ok=True)
+    with _LOCK:
+        _CHUNKS_FILE.unlink(missing_ok=True)
+        _EMBED_FILE.unlink(missing_ok=True)
+        _CACHE["sig"] = None
+
+
+def get_index_health() -> dict:
+    chunks, _, vecs, model = _load_state()
+    has_vectors = vecs is not None and len(vecs) == len(chunks) and len(chunks) > 0
+    return {
+        "total_chunks": len(chunks),
+        "total_docs": len({c["document_name"] for c in chunks}),
+        "has_vectors": has_vectors,
+        "embed_model": model if has_vectors else "bm25-only",
+        "embed_dim": int(vecs.shape[1]) if has_vectors else 0,
+    }
 
 
 def list_documents() -> list[dict]:
-    chunks = _load_chunks()
+    chunks, _, _, _ = _load_state()
     docs: dict[str, dict] = {}
     for c in chunks:
         name = c["document_name"]
@@ -77,8 +151,7 @@ def list_documents() -> list[dict]:
 
 
 def delete_document(document_name: str) -> int:
-    chunks = _load_chunks()
-    vectors, model = _load_embeddings()
+    chunks, _, vectors, model = _load_state()
     keep_idx = [i for i, c in enumerate(chunks) if c["document_name"] != document_name]
     removed = len(chunks) - len(keep_idx)
     if removed == 0:
@@ -87,6 +160,19 @@ def delete_document(document_name: str) -> int:
     new_vecs = vectors[keep_idx] if (vectors is not None and len(vectors) == len(chunks)) else None
     _save(new_chunks, new_vecs, model)
     return removed
+
+
+def replace_all_embeddings(vectors_in: list[list[float]], embed_model: str) -> int:
+    chunks, _, _, _ = _load_state()
+    if len(vectors_in) != len(chunks):
+        raise ValueError("Vector count does not match chunk count.")
+    _save(chunks, np.array(vectors_in, dtype=np.float32), embed_model)
+    return len(chunks)
+
+
+def get_all_chunks() -> list[dict]:
+    chunks, _, _, _ = _load_state()
+    return list(chunks)
 
 
 def upsert_document(
@@ -98,9 +184,7 @@ def upsert_document(
     source_type: str = "file",
     source_url: str = "",
 ) -> int:
-    """Replace any existing chunks for document_name and append the new chunks + vectors."""
-    existing = _load_chunks()
-    old_vecs, old_model = _load_embeddings()
+    existing, _, old_vecs, old_model = _load_state()
     keep_idx = [i for i, c in enumerate(existing) if c["document_name"] != document_name]
     kept_chunks = [existing[i] for i in keep_idx]
     kept_vecs = old_vecs[keep_idx] if (old_vecs is not None and len(old_vecs) == len(existing) and len(keep_idx) > 0) else None
@@ -134,7 +218,6 @@ def upsert_document(
         elif len(kept_chunks) == 0:
             final_vecs = new_arr
         else:
-            # Mixed embedding dimensions/providers -> keep BM25 clean rather than corrupting vector space
             final_vecs = None
             final_model = "bm25-only"
     elif kept_vecs is not None and len(kept_chunks) == len(final_chunks):
@@ -145,10 +228,10 @@ def upsert_document(
     return len(new_chunks)
 
 
-def _bm25_scores(query: str, docs_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75) -> np.ndarray:
+def _bm25_scores(query: str, raw_texts: list[str], docs_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75) -> np.ndarray:
     n = len(docs_tokens)
     scores = np.zeros(n, dtype=np.float32)
-    q_terms = _tokenize(query)
+    q_terms = tokenize(query)
     if n == 0 or not q_terms:
         return scores
 
@@ -157,6 +240,10 @@ def _bm25_scores(query: str, docs_tokens: list[list[str]], k1: float = 1.5, b: f
     for d in docs_tokens:
         for term in set(d):
             df[term] += 1
+
+    # Exact phrase match boost rewards contiguous multi-word queries
+    phrase = " ".join(tokenize(query, drop_stopwords=False))
+    has_phrase = len(q_terms) >= 2 and len(phrase) >= 5
 
     for i, doc in enumerate(docs_tokens):
         dl = len(doc)
@@ -170,8 +257,38 @@ def _bm25_scores(query: str, docs_tokens: list[list[str]], k1: float = 1.5, b: f
                 continue
             idf = math.log((n - df[term] + 0.5) / (df[term] + 0.5) + 1.0)
             s += idf * ((f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / max(avgdl, 1e-6))))
+        if has_phrase and s > 0 and phrase in raw_texts[i].lower():
+            s *= 1.35
         scores[i] = s
     return scores
+
+
+def _merge_adjacent(results: list[dict], max_gap_sec: float = 5.0) -> list[dict]:
+    """Collapse heavily overlapping adjacent hits from the same document while preserving best score."""
+    if len(results) <= 1:
+        return results
+    kept: list[dict] = []
+    for r in results:
+        merged = False
+        for k in kept:
+            if (
+                r["document_name"] == k["document_name"]
+                and r["start_time"] <= k["end_time"] + max_gap_sec
+                and k["start_time"] <= r["end_time"] + max_gap_sec
+            ):
+                k["start_time"] = min(k["start_time"], r["start_time"])
+                k["end_time"] = max(k["end_time"], r["end_time"])
+                if len(r["text"]) > len(k["text"]):
+                    k["text"] = r["text"]
+                k["score"] = max(k["score"], r["score"])
+                if r["match_type"] == "hybrid":
+                    k["match_type"] = "hybrid"
+                merged = True
+                break
+        if not merged:
+            kept.append(dict(r))
+    kept.sort(key=lambda x: -x["score"])
+    return kept
 
 
 def search_hybrid(
@@ -181,9 +298,10 @@ def search_hybrid(
     top_k: int = 8,
     min_score: float = 0.0,
     document_names: list[str] | None = None,
+    mode: str = "hybrid",
 ) -> list[dict]:
-    """Hybrid Okapi BM25 + cosine similarity fused via Reciprocal Rank Fusion (RRF)."""
-    chunks = _load_chunks()
+    """Hybrid Okapi BM25 + dense cosine fused with RRF and adjacent-segment deduplication."""
+    chunks, all_tokens, vecs, store_model = _load_state()
     if not chunks:
         return []
 
@@ -196,12 +314,13 @@ def search_hybrid(
         return []
 
     sub_chunks = [chunks[i] for i in idx_map]
-    docs_tokens = [_tokenize(c["text"]) for c in sub_chunks]
-    bm25 = _bm25_scores(query, docs_tokens)
+    sub_tokens = [all_tokens[i] for i in idx_map]
+    sub_texts = [c["text"] for c in sub_chunks]
+    bm25 = _bm25_scores(query, sub_texts, sub_tokens)
 
-    vecs, store_model = _load_embeddings()
     use_dense = (
-        query_vector is not None
+        mode != "lexical"
+        and query_vector is not None
         and vecs is not None
         and len(vecs) == len(chunks)
         and store_model == query_embed_model
@@ -216,21 +335,19 @@ def search_hybrid(
         norms = np.linalg.norm(sub_vecs, axis=1) + 1e-9
         dense = (sub_vecs @ qv) / (norms * qv_norm)
 
-    # Reciprocal Rank Fusion (k=60)
     k_rrf = 60.0
-    bm25_ranks = np.argsort(-bm25)
     rrf = np.zeros(len(sub_chunks), dtype=np.float32)
-    for rank, pos in enumerate(bm25_ranks):
-        if bm25[pos] > 0:
-            rrf[pos] += 1.0 / (k_rrf + rank + 1)
+    if mode != "semantic":
+        for rank, pos in enumerate(np.argsort(-bm25)):
+            if bm25[pos] > 0:
+                rrf[pos] += 1.0 / (k_rrf + rank + 1)
 
     if use_dense:
-        dense_ranks = np.argsort(-dense)
-        for rank, pos in enumerate(dense_ranks):
+        for rank, pos in enumerate(np.argsort(-dense)):
             if dense[pos] > 0:
                 rrf[pos] += 1.0 / (k_rrf + rank + 1)
 
-    max_possible = (2.0 if use_dense else 1.0) / (k_rrf + 1.0)
+    max_possible = (2.0 if (use_dense and mode != "semantic") else 1.0) / (k_rrf + 1.0)
     results = []
     for i, c in enumerate(sub_chunks):
         norm_score = float(rrf[i] / max_possible) if max_possible > 0 else 0.0
@@ -258,4 +375,5 @@ def search_hybrid(
         )
 
     results.sort(key=lambda r: -r["score"])
-    return results[:top_k]
+    merged = _merge_adjacent(results[: max(top_k * 2, 12)])
+    return merged[:top_k]

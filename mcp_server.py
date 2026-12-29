@@ -1,17 +1,20 @@
-"""FastMCP server exposing Ragie-free hybrid Video RAG tools."""
+"""FastMCP server exposing hardened, Ragie-free hybrid Video RAG tools."""
 
 from datetime import datetime
 
 from mcp.server.fastmcp import FastMCP
 
+from config import safe_filename
 from pipeline import (
     answer_question,
     chunk_video,
     clear_index,
     generate_notes,
+    get_index_health,
     ingest_data,
     ingest_youtube_url,
     list_documents,
+    reembed_index,
     retrieve_data,
 )
 
@@ -54,15 +57,38 @@ def list_indexed_videos_tool() -> list[dict]:
 
 
 @mcp.tool()
+def index_health_tool() -> dict:
+    """Return index health summary (chunk count, doc count, embedding model, dimension)."""
+    return get_index_health()
+
+
+@mcp.tool()
+def reembed_index_tool() -> dict:
+    """Recompute dense embeddings for all indexed chunks using the active API key."""
+    try:
+        return reembed_index()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@mcp.tool()
 def retrieve_data_tool(
     query: str,
     min_score: float = 0.0,
     top_k: int = 8,
     document_names: list[str] | None = None,
+    mode: str = "hybrid",
 ) -> list[dict]:
     """Run hybrid BM25 + semantic cosine retrieval (RRF) across indexed videos."""
     try:
-        return retrieve_data(query, top_k=top_k, min_score=min_score, document_names=document_names)
+        valid_mode = mode if mode in ("hybrid", "semantic", "lexical") else "hybrid"
+        return retrieve_data(
+            query,
+            top_k=max(1, min(int(top_k), 50)),
+            min_score=max(0.0, min(float(min_score), 1.0)),
+            document_names=document_names,
+            mode=valid_mode,
+        )
     except Exception as e:
         return [{"error": str(e)}]
 
@@ -75,7 +101,7 @@ def answer_question_tool(
 ) -> dict:
     """Retrieve matching video segments and synthesize a grounded answer with [MM:SS] citations."""
     try:
-        chunks = retrieve_data(query, top_k=top_k, document_names=document_names)
+        chunks = retrieve_data(query, top_k=max(1, min(int(top_k), 50)), document_names=document_names)
         answer, provider = answer_question(query, chunks)
         return {"answer": answer, "provider": provider, "sources": chunks}
     except Exception as e:
@@ -99,13 +125,18 @@ def generate_notes_tool(
     min_score: float = 0.0,
     output_path: str | None = None,
 ) -> str:
-    """Generate structured grounded Markdown notes with timestamps and save to disk."""
+    """Generate structured grounded Markdown notes with timestamps and save safely inside notes/."""
     try:
         if output_path is None:
-            safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in query_or_topic[:30]).strip() or "topic"
+            safe = safe_filename(query_or_topic[:32], default="topic")
             ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            output_path = f"notes/notes_{safe}_{ts}.md"
-        return generate_notes(query_or_topic, document_names=document_names, min_score=min_score, output_path=output_path)
+            output_path = f"notes_{safe}_{ts}.md"
+        return generate_notes(
+            query_or_topic,
+            document_names=document_names,
+            min_score=max(0.0, min(float(min_score), 1.0)),
+            output_path=output_path,
+        )
     except Exception as e:
         return f"Failed to generate notes: {e}"
 

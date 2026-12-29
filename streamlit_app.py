@@ -1,10 +1,22 @@
-"""ARCHIVE — Ragie-free Hybrid Video RAG & MCP Intelligence Platform."""
+"""ARCHIVE — Production Ragie-free Hybrid Video RAG & MCP Intelligence Platform."""
 
+import html
+import json
 from pathlib import Path
+from urllib.parse import urlparse
 
 import streamlit as st
 
-from config import CHUNKS_DIR, NOTES_DIR, VIDEOS_DIR
+from config import (
+    CHUNKS_DIR,
+    DEFAULT_MIN_SCORE,
+    DEFAULT_TOP_K,
+    MAX_UPLOAD_MB,
+    NOTES_DIR,
+    VIDEOS_DIR,
+    safe_filename,
+    safe_resolve_child,
+)
 from pipeline import (
     answer_question,
     chunk_video,
@@ -12,10 +24,14 @@ from pipeline import (
     delete_document,
     format_timestamp,
     generate_notes,
+    get_all_chunks,
+    get_index_health,
     get_provider_status,
+    highlight_terms_html,
     ingest_data,
     ingest_youtube_url,
     list_documents,
+    reembed_index,
     retrieve_data,
 )
 from utils.youtube_utils import download_youtube_video
@@ -30,8 +46,31 @@ st.set_page_config(
 for d in (VIDEOS_DIR, CHUNKS_DIR, NOTES_DIR):
     Path(d).mkdir(parents=True, exist_ok=True)
 
-for k, v in (("results", []), ("answer", ""), ("answer_provider", ""), ("clips", {}), ("history", []), ("notes_text", "")):
+for k, v in (
+    ("results", []),
+    ("last_query", ""),
+    ("answer", ""),
+    ("answer_provider", ""),
+    ("clips", {}),
+    ("history", []),
+    ("notes_text", ""),
+):
     st.session_state.setdefault(k, v)
+
+
+def _esc(val: object) -> str:
+    return html.escape(str(val), quote=True)
+
+
+def _safe_http_url(url: str) -> str | None:
+    try:
+        parsed = urlparse(url.strip())
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return url.strip()
+    except Exception:
+        pass
+    return None
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # DESIGN SYSTEM — Darkroom Editorial / Restrained Emerald (#2F9E8B)
@@ -50,7 +89,7 @@ st.markdown(
   --mist:      #C8D4D1;
   --emerald:   #2F9E8B;
   --emerald-2: #3BB8A2;
-  --em-soft:   rgba(47, 158, 139, 0.14);
+  --em-soft:   rgba(47, 158, 139, 0.15);
   --sand:      #D4B47C;
   --muted:     #899B97;
   --serif:     'Times New Roman', Times, Georgia, serif;
@@ -85,6 +124,14 @@ html, body, .stApp,
 }
 [data-testid="stSidebarCollapseButton"] { display: none !important; }
 
+/* Query term highlight */
+mark.qhl {
+  background: rgba(59, 184, 162, 0.22);
+  color: #EFF4F3;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
 /* Masthead */
 .masthead {
   padding-bottom: 18px;
@@ -111,12 +158,7 @@ html, body, .stApp,
   padding: 0 !important;
 }
 .masthead h1 .hl { color: var(--emerald-2); }
-.pill-row {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 14px;
-}
+.pill-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 .spec-pill {
   font: 500 10px/1 var(--micro);
   text-transform: uppercase;
@@ -188,26 +230,15 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label {
   letter-spacing: 0.1em !important;
   transition: background-color 180ms var(--ease), border-color 180ms var(--ease) !important;
 }
-section[data-testid="stSidebar"] div[data-testid="stRadio"] label:hover {
-  background: var(--surface) !important;
-}
+section[data-testid="stSidebar"] div[data-testid="stRadio"] label:hover { background: var(--surface) !important; }
 section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) {
   background: var(--em-soft) !important;
   border-color: rgba(47, 158, 139, 0.4) !important;
 }
-section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) p {
-  color: var(--emerald-2) !important;
-}
+section[data-testid="stSidebar"] div[data-testid="stRadio"] label:has(input:checked) p { color: var(--emerald-2) !important; }
 section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-child { display: none !important; }
 
-/* Circular Upload Dropzone (version-proof across Streamlit 1.35+ / Cloud latest) */
-.stFileUploader label {
-  font: 600 10px/1 var(--micro) !important;
-  letter-spacing: 0.12em !important;
-  text-transform: uppercase !important;
-  color: var(--muted) !important;
-  margin-bottom: 8px !important;
-}
+/* Version-proof circular + Upload Dropzone */
 [data-testid="stFileUploaderDropzone"] {
   display: flex !important;
   flex-direction: column !important;
@@ -305,18 +336,15 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
 }
 
 /* Inputs & Buttons */
-.stTextInput input, .stTextArea textarea,
-[data-baseweb="select"] > div {
+.stTextInput input, .stTextArea textarea, [data-baseweb="select"] > div {
   background: var(--surface) !important;
   border: 1px solid var(--border) !important;
   border-radius: 10px !important;
   color: var(--ink) !important;
   font-family: var(--micro) !important;
 }
-.stTextInput input:focus, .stTextArea textarea:focus {
-  border-color: var(--emerald) !important;
-}
-.stButton > button, .stDownloadButton > button {
+.stTextInput input:focus, .stTextArea textarea:focus { border-color: var(--emerald) !important; }
+.stButton > button, .stDownloadButton > button, .stLinkButton > a {
   background: var(--surface) !important;
   border: 1px solid var(--border-hi) !important;
   border-radius: 9999px !important;
@@ -328,7 +356,7 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   min-height: 40px !important;
   transition: background-color 180ms var(--ease), border-color 180ms var(--ease), transform 160ms var(--ease) !important;
 }
-.stButton > button:hover, .stDownloadButton > button:hover {
+.stButton > button:hover, .stDownloadButton > button:hover, .stLinkButton > a:hover {
   background: var(--surface-2) !important;
   border-color: var(--emerald-2) !important;
   transform: translateY(-1px) !important;
@@ -361,22 +389,44 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   color: var(--muted);
   margin: 18px 0 8px;
 }
+.file-row {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  height: 40px;
+  min-height: 40px;
+  padding: 0 16px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: nowrap;
+}
+div[data-testid="stMarkdownContainer"]:has(.file-row),
+div[data-testid="stMarkdown"]:has(.file-row),
+div[data-testid="stElementContainer"]:has(.file-row) {
+  margin-bottom: 0 !important;
+  padding-bottom: 0 !important;
+  line-height: 1 !important;
+}
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 16px;
   padding: 18px 20px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
   animation: fadeIn 300ms var(--ease);
 }
-.answer-card {
+.answer-head {
   background: var(--surface);
   border: 1px solid rgba(47, 158, 139, 0.35);
   border-left: 3px solid var(--emerald);
-  border-radius: 14px;
-  padding: 20px 22px;
-  margin: 16px 0;
-  animation: fadeIn 300ms var(--ease);
+  border-radius: 12px;
+  padding: 12px 18px;
+  margin: 14px 0 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
 }
 .panel-head {
   display: flex;
@@ -387,7 +437,8 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   margin-bottom: 10px;
   border-bottom: 1px solid var(--border);
 }
-.panel-title { font: 500 12px/1 var(--serif); letter-spacing: 0.1em; text-transform: uppercase; color: var(--mist); }
+.panel-title { font: 500 12px/1 var(--serif); letter-spacing: 0.08em; text-transform: uppercase; color: var(--mist); }
+.file-name { font: 500 13px/1.2 var(--micro); color: var(--ink); word-break: break-word; }
 .badge {
   font: 600 9px/1 var(--micro);
   letter-spacing: 0.1em;
@@ -397,6 +448,7 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   border: 1px solid var(--border);
   color: var(--sand);
   background: rgba(212, 180, 124, 0.10);
+  white-space: nowrap;
 }
 .badge.hybrid { color: var(--emerald-2); border-color: rgba(47, 158, 139, 0.45); background: var(--em-soft); }
 .seg-meta {
@@ -410,11 +462,7 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   margin-bottom: 10px;
 }
 .seg-meta b { color: var(--emerald-2); font-weight: 600; }
-.seg-body {
-  font: 400 14px/1.6 var(--micro);
-  color: var(--ink);
-  margin: 0;
-}
+.seg-body { font: 400 14px/1.62 var(--micro); color: var(--ink); margin: 0; }
 .score-bar { height: 3px; background: rgba(239, 244, 243, 0.08); border-radius: 9999px; overflow: hidden; margin-top: 12px; }
 .score-fill { height: 100%; background: var(--emerald); border-radius: 9999px; }
 
@@ -438,7 +486,7 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
   border: 1px solid var(--border);
   border-radius: 16px;
   overflow: hidden;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
 }
 .kpi-cell { padding: 16px 18px; border-right: 1px solid var(--border); }
 .kpi-cell:last-child { border-right: none; }
@@ -446,6 +494,12 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
 .kpi-v { font: 500 clamp(22px, 2.2vw, 30px)/1 var(--serif); color: var(--ink); font-variant-numeric: tabular-nums; }
 .kpi-v.em { color: var(--emerald-2); }
 
+[data-testid="stExpander"] {
+  background: var(--surface) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: 14px !important;
+  margin-top: 12px !important;
+}
 .stAlert {
   background: var(--surface) !important;
   border: 1px solid var(--border) !important;
@@ -455,6 +509,7 @@ section[data-testid="stSidebar"] div[data-testid="stRadio"] label > div:first-ch
 @media (max-width: 640px) {
   .main .block-container { padding: 14px 14px 40px !important; }
   .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stButton > button, .stDownloadButton > button { min-height: 42px !important; }
   [data-testid="stFileUploaderDropzone"] button { width: 68px !important; min-width: 68px !important; height: 68px !important; min-height: 68px !important; }
 }
 #MainMenu, footer, .stDeployButton,
@@ -472,7 +527,7 @@ def render_timeline(results: list[dict]) -> None:
     if max_t <= 0:
         return
     dots = "".join(
-        f'<span class="tl-dot" title="{r["document_name"]} {format_timestamp(r["start_time"])}" '
+        f'<span class="tl-dot" title="{_esc(r["document_name"])} {format_timestamp(r["start_time"])}" '
         f'style="left:{min(max(r["start_time"] / max_t * 100, 1), 99):.1f}%"></span>'
         for r in results
     )
@@ -485,9 +540,9 @@ def render_timeline(results: list[dict]) -> None:
 
 def main() -> None:
     status = get_provider_status()
+    health = get_index_health()
     indexed_docs = list_documents()
     local_videos = sorted(Path(VIDEOS_DIR).glob("*.mp4"), key=lambda p: p.name.lower())
-    total_chunks = sum(d["chunks"] for d in indexed_docs)
 
     with st.sidebar:
         st.markdown(
@@ -501,9 +556,10 @@ def main() -> None:
         st.markdown('<div class="sb-sec">ACTIVE BACKEND</div>', unsafe_allow_html=True)
         st.markdown(
             f'<div class="engine-card">'
-            f'<div class="eng-row"><span class="eng-k">VIDEO</span><span class="eng-v">{status["video"]}</span></div>'
-            f'<div class="eng-row"><span class="eng-k">EMBED</span><span class="eng-v">{status["embeddings"]}</span></div>'
-            f'<div class="eng-row"><span class="eng-k">LLM</span><span class="eng-v">{status["llm"]}</span></div>'
+            f'<div class="eng-row"><span class="eng-k">VIDEO</span><span class="eng-v">{_esc(status["video"])}</span></div>'
+            f'<div class="eng-row"><span class="eng-k">EMBED</span><span class="eng-v">{_esc(status["embeddings"])}</span></div>'
+            f'<div class="eng-row"><span class="eng-k">LLM</span><span class="eng-v">{_esc(status["llm"])}</span></div>'
+            f'<div class="eng-row"><span class="eng-k">INDEX</span><span class="eng-v">{_esc(health["embed_model"])}</span></div>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -514,15 +570,15 @@ def main() -> None:
         f'<h1>VIDEO <span class="hl">INTELLIGENCE</span></h1>'
         f'<div class="pill-row">'
         f'<span class="spec-pill">LOCAL MP4<b>{len(local_videos)}</b></span>'
-        f'<span class="spec-pill">INDEXED<b class="em">{len(indexed_docs)}</b></span>'
-        f'<span class="spec-pill">CHUNKS<b>{total_chunks}</b></span>'
-        f'<span class="spec-pill">SEARCH<b class="em">BM25 + RRF</b></span>'
+        f'<span class="spec-pill">INDEXED<b class="em">{health["total_docs"]}</b></span>'
+        f'<span class="spec-pill">CHUNKS<b>{health["total_chunks"]}</b></span>'
+        f'<span class="spec-pill">MODE<b class="em">{"HYBRID RRF" if health["has_vectors"] else "BM25"}</b></span>'
         f'</div></div>',
         unsafe_allow_html=True,
     )
 
     if status["has_any_key"] == "False":
-        st.info("No API key set. YouTube URLs with captions still index and search with BM25; add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY for MP4 video analysis, embeddings, and AI answers.")
+        st.info("No API key set. YouTube captions index & search via BM25 with zero keys; add GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY for MP4 analysis, dense embeddings, and AI answers.")
 
     # ── LIBRARY ────────────────────────────────────────────────────────────────
     if page == "LIBRARY":
@@ -566,9 +622,18 @@ def main() -> None:
         if uploads:
             saved = 0
             for f in uploads:
-                dest = Path(VIDEOS_DIR) / f.name
+                data = f.read()
+                if not data:
+                    continue
+                if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
+                    st.error(f"{f.name} exceeds {MAX_UPLOAD_MB} MB limit.")
+                    continue
+                clean_name = safe_filename(f.name, default="video.mp4")
+                if not clean_name.lower().endswith(".mp4"):
+                    clean_name += ".mp4"
+                dest = safe_resolve_child(VIDEOS_DIR, clean_name)
                 if not dest.exists():
-                    dest.write_bytes(f.read())
+                    dest.write_bytes(data)
                     saved += 1
             if saved:
                 st.success(f"Saved {saved} video file(s).")
@@ -581,24 +646,25 @@ def main() -> None:
                 c1, c2 = st.columns([5, 1], vertical_alignment="center")
                 with c1:
                     st.markdown(
-                        f'<div class="panel" style="padding:11px 16px;margin-bottom:0;display:flex;justify-content:space-between;align-items:center">'
-                        f'<span class="panel-title" style="text-transform:none;letter-spacing:0">{vid.name}</span>'
+                        f'<div class="file-row">'
+                        f'<span class="file-name">{_esc(vid.name)}</span>'
                         f'<span class="badge">{mb:.1f} MB</span></div>',
                         unsafe_allow_html=True,
                     )
                 with c2:
                     if st.button("DELETE", key=f"del_vid_{vid.name}", use_container_width=True):
-                        vid.unlink(missing_ok=True)
+                        safe_resolve_child(VIDEOS_DIR, vid.name).unlink(missing_ok=True)
                         st.rerun()
 
     # ── INDEX ──────────────────────────────────────────────────────────────────
     elif page == "INDEX":
         st.markdown('<div class="sec-title">INDEX</div>', unsafe_allow_html=True)
+        vec_label = f"{health['embed_dim']}D" if health["has_vectors"] else "BM25"
         st.markdown(
             f'<div class="kpi-strip">'
-            f'<div class="kpi-cell"><div class="kpi-k">INDEXED VIDEOS</div><div class="kpi-v em">{len(indexed_docs)}</div></div>'
-            f'<div class="kpi-cell"><div class="kpi-k">TOTAL CHUNKS</div><div class="kpi-v">{total_chunks}</div></div>'
-            f'<div class="kpi-cell"><div class="kpi-k">ENGINE</div><div class="kpi-v" style="font-size:16px;padding-top:6px">{status["embeddings"].split()[0].upper()}</div></div>'
+            f'<div class="kpi-cell"><div class="kpi-k">INDEXED VIDEOS</div><div class="kpi-v em">{health["total_docs"]}</div></div>'
+            f'<div class="kpi-cell"><div class="kpi-k">TOTAL CHUNKS</div><div class="kpi-v">{health["total_chunks"]}</div></div>'
+            f'<div class="kpi-cell"><div class="kpi-k">VECTOR SPACE</div><div class="kpi-v">{_esc(vec_label)}</div></div>'
             f'</div>',
             unsafe_allow_html=True,
         )
@@ -607,11 +673,15 @@ def main() -> None:
         selected = st.multiselect("SELECT LOCAL MP4 FILES TO INDEX", names, default=names)
         replace_all = st.checkbox("Replace existing index before indexing", value=False)
 
-        run_idx = st.button("START INDEXING", type="primary", use_container_width=True)
+        b1, b2 = st.columns([2, 1], vertical_alignment="center")
+        with b1:
+            run_idx = st.button("START INDEXING", type="primary", use_container_width=True)
+        with b2:
+            reembed_btn = st.button("RE-EMBED INDEX", use_container_width=True, disabled=health["total_chunks"] == 0)
 
         if run_idx:
             if not selected:
-                st.warning("Select at least one MP4 file (or import a YouTube URL from LIBRARY).")
+                st.warning("Select at least one MP4 file (or import a YouTube URL in LIBRARY).")
             else:
                 try:
                     with st.spinner("Analyzing videos and building hybrid index..."):
@@ -627,18 +697,27 @@ def main() -> None:
                 except Exception as e:
                     st.error(f"Indexing failed: {e}")
 
+        if reembed_btn:
+            try:
+                with st.spinner("Recomputing dense embeddings for all chunks..."):
+                    res = reembed_index()
+                st.success(f"Re-embedded {res['chunks']} chunks with {res['embeddings']}.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Re-embed failed: {e}")
+
         if indexed_docs:
             st.markdown('<div class="sec-kicker">INDEXED DOCUMENTS</div>', unsafe_allow_html=True)
             for doc in indexed_docs:
-                c1, c2 = st.columns([5, 1])
+                c1, c2 = st.columns([5, 1], vertical_alignment="center")
                 with c1:
                     st.markdown(
-                        f'<div class="panel" style="padding:12px 16px;margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">'
-                        f'<span class="panel-title" style="text-transform:none;letter-spacing:0">{doc["document_name"]}</span>'
+                        f'<div class="file-row" style="padding:8px 16px">'
+                        f'<span class="file-name">{_esc(doc["document_name"])}</span>'
                         f'<span class="seg-meta" style="margin:0">'
                         f'<span>CHUNKS <b>{doc["chunks"]}</b></span>'
                         f'<span>LENGTH <b>{format_timestamp(doc["duration"])}</b></span>'
-                        f'<span>{doc["provider"]}</span>'
+                        f'<span>{_esc(doc["provider"])}</span>'
                         f'</span></div>',
                         unsafe_allow_html=True,
                     )
@@ -656,6 +735,15 @@ def main() -> None:
             return
 
         doc_filter = st.multiselect("FILTER VIDEOS", doc_names, default=doc_names)
+        with st.expander("RETRIEVAL SETTINGS", expanded=False):
+            r1, r2, r3 = st.columns(3)
+            with r1:
+                mode = st.selectbox("MODE", ["hybrid", "semantic", "lexical"], index=0)
+            with r2:
+                top_k = st.slider("TOP K", 3, 20, DEFAULT_TOP_K, 1)
+            with r3:
+                min_score = st.slider("MIN SCORE", 0.0, 0.8, DEFAULT_MIN_SCORE, 0.05)
+
         q1, q2 = st.columns([4, 1.2], vertical_alignment="center")
         with q1:
             query = st.text_input("Question", placeholder="Ask anything across your indexed videos...", label_visibility="collapsed")
@@ -668,8 +756,15 @@ def main() -> None:
             else:
                 try:
                     with st.spinner("Running hybrid retrieval and synthesizing answer..."):
-                        hits = retrieve_data(query.strip(), document_names=doc_filter or None)
+                        hits = retrieve_data(
+                            query.strip(),
+                            top_k=top_k,
+                            min_score=min_score,
+                            document_names=doc_filter or None,
+                            mode=mode,
+                        )
                         ans, prov = answer_question(query.strip(), hits, history=st.session_state.history)
+                    st.session_state.last_query = query.strip()
                     st.session_state.results = hits
                     st.session_state.answer = ans
                     st.session_state.answer_provider = prov
@@ -679,11 +774,10 @@ def main() -> None:
 
         if st.session_state.answer:
             st.markdown(
-                f'<div class="answer-card" style="padding:12px 18px;margin-bottom:8px">'
-                f'<div class="panel-head" style="border:none;padding:0;margin:0">'
+                f'<div class="answer-head">'
                 f'<span class="panel-title">ANSWER</span>'
-                f'<span class="badge hybrid">{st.session_state.answer_provider}</span>'
-                f'</div></div>',
+                f'<span class="badge hybrid">{_esc(st.session_state.answer_provider)}</span>'
+                f'</div>',
                 unsafe_allow_html=True,
             )
             st.markdown(st.session_state.answer)
@@ -695,39 +789,47 @@ def main() -> None:
                 ts = f"{format_timestamp(r['start_time'])}–{format_timestamp(r['end_time'])}"
                 score_pct = min(max(r["score"] * 100, 0), 100)
                 badge_cls = "hybrid" if r.get("match_type") == "hybrid" else ""
-                c1, c2 = st.columns([4, 1])
+                body_html = highlight_terms_html(r["text"], st.session_state.last_query)
+                c1, c2 = st.columns([4, 1], vertical_alignment="center")
                 with c1:
                     st.markdown(
-                        f'<div class="panel" style="margin-bottom:8px">'
+                        f'<div class="panel">'
                         f'<div class="panel-head">'
-                        f'<span class="panel-title" style="text-transform:none;letter-spacing:0">{r["document_name"]}</span>'
-                        f'<span class="badge {badge_cls}">{r.get("match_type", "lexical")} · {score_pct:.0f}%</span>'
+                        f'<span class="file-name">{_esc(r["document_name"])}</span>'
+                        f'<span class="badge {badge_cls}">{_esc(r.get("match_type", "lexical"))} · {score_pct:.0f}%</span>'
                         f'</div>'
-                        f'<div class="seg-meta"><span>TIMESTAMP <b>{ts}</b></span><span>{r.get("provider", "")}</span></div>'
-                        f'<p class="seg-body">{r["text"]}</p>'
+                        f'<div class="seg-meta"><span>TIMESTAMP <b>{ts}</b></span><span>{_esc(r.get("provider", ""))}</span></div>'
+                        f'<p class="seg-body">{body_html}</p>'
                         f'<div class="score-bar"><div class="score-fill" style="width:{score_pct:.1f}%"></div></div>'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
                 with c2:
-                    has_local = (Path(VIDEOS_DIR) / r["document_name"]).exists()
-                    if has_local:
+                    safe_local = None
+                    try:
+                        cand = safe_resolve_child(VIDEOS_DIR, r["document_name"])
+                        if cand.exists():
+                            safe_local = cand
+                    except ValueError:
+                        pass
+                    if safe_local:
                         if st.button("CUT CLIP", key=f"clip_{i}", use_container_width=True):
                             try:
                                 with st.spinner("Cutting clip..."):
-                                    cp = chunk_video(r["document_name"], r["start_time"], r["end_time"])
+                                    cp = chunk_video(safe_local.name, r["start_time"], r["end_time"])
                                 st.session_state.clips[f"clip_{i}"] = str(cp)
                             except Exception as e:
                                 st.error(f"Clip failed: {e}")
-                    elif r.get("source_url"):
-                        url = r["source_url"]
-                        sep = "&" if "?" in url else "?"
-                        st.link_button("OPEN AT TS", f"{url}{sep}t={int(r['start_time'])}s", use_container_width=True)
+                    else:
+                        safe_url = _safe_http_url(r.get("source_url", ""))
+                        if safe_url:
+                            sep = "&" if "?" in safe_url else "?"
+                            st.link_button("OPEN AT TS", f"{safe_url}{sep}t={int(r['start_time'])}s", use_container_width=True)
                 if f"clip_{i}" in st.session_state.clips and Path(st.session_state.clips[f"clip_{i}"]).exists():
                     st.video(st.session_state.clips[f"clip_{i}"])
 
         st.markdown('<div class="sec-kicker">STRUCTURED NOTES</div>', unsafe_allow_html=True)
-        n1, n2 = st.columns([4, 1.2])
+        n1, n2 = st.columns([4, 1.2], vertical_alignment="center")
         with n1:
             topic = st.text_input("Notes topic", placeholder="Topic for structured study notes...", label_visibility="collapsed")
         with n2:
@@ -758,6 +860,7 @@ def main() -> None:
     # ── EXPORTS ────────────────────────────────────────────────────────────────
     elif page == "EXPORTS":
         st.markdown('<div class="sec-title">EXPORTS</div>', unsafe_allow_html=True)
+
         clips_ok = [(k, p) for k, p in st.session_state.clips.items() if Path(p).exists()]
         if clips_ok:
             st.markdown('<div class="sec-kicker">VIDEO CLIPS</div>', unsafe_allow_html=True)
@@ -767,11 +870,25 @@ def main() -> None:
         else:
             st.info("No clips generated yet.")
 
-        if st.session_state.notes_text:
-            st.markdown('<div class="sec-kicker">NOTES</div>', unsafe_allow_html=True)
-            st.download_button("DOWNLOAD NOTES (.MD)", st.session_state.notes_text, file_name="video_notes.md", mime="text/markdown")
-        else:
-            st.info("No notes generated yet.")
+        st.markdown('<div class="sec-kicker">DOCUMENTS &amp; DATA</div>', unsafe_allow_html=True)
+        e1, e2, e3 = st.columns(3)
+        with e1:
+            if st.session_state.notes_text:
+                st.download_button("NOTES (.MD)", st.session_state.notes_text, file_name="video_notes.md", mime="text/markdown", use_container_width=True)
+            else:
+                st.caption("No notes generated yet.")
+        with e2:
+            if st.session_state.history:
+                qa_md = "\n\n---\n\n".join(f"### Q: {h['query']}\n\n{h['answer']}" for h in st.session_state.history)
+                st.download_button("Q&A LOG (.MD)", qa_md, file_name="video_qa_history.md", mime="text/markdown", use_container_width=True)
+            else:
+                st.caption("No Q&A history yet.")
+        with e3:
+            all_chunks = get_all_chunks()
+            if all_chunks:
+                st.download_button("INDEX (.JSON)", json.dumps(all_chunks, indent=2), file_name="video_index.json", mime="application/json", use_container_width=True)
+            else:
+                st.caption("No indexed chunks yet.")
 
 
 if __name__ == "__main__":

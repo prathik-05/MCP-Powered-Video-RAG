@@ -1,7 +1,8 @@
-"""Structured grounded note generation (Gemini / Groq / OpenAI + extractive fallback)."""
+"""Structured grounded note generation (Gemini / Groq / OpenAI + extractive fallback, path-safe)."""
 
 from pathlib import Path
 
+from config import NOTES_DIR, safe_output_path
 from rag.providers import generate_text
 from rag.retriever import retrieve_data
 from utils.video_utils import format_timestamp
@@ -42,8 +43,8 @@ def generate_notes(
             notes += f"### {c['document_name']} · [{ts}]\n{c['text']}\n\n"
 
     if output_path:
-        out = Path(output_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
+        out = safe_output_path(NOTES_DIR, output_path, "notes.md")
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
         out.write_text(notes, encoding="utf-8")
 
     return notes

@@ -1,4 +1,4 @@
-"""Video clip cutting (MoviePy 1.x & 2.x compatible) + timestamp formatting."""
+"""Video clip cutting (MoviePy 1.x & 2.x compatible, path-traversal safe) + timestamp formatting."""
 
 import logging
 from pathlib import Path
@@ -10,7 +10,7 @@ except ImportError:
     from moviepy.editor import VideoFileClip
     _MOVIEPY_V2 = False
 
-from config import CHUNKS_DIR, VIDEO_PADDING, VIDEOS_DIR
+from config import CHUNKS_DIR, VIDEO_PADDING, VIDEOS_DIR, safe_filename, safe_resolve_child
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +28,14 @@ def chunk_video(
     end_time: float,
     directory: str = VIDEOS_DIR,
 ) -> Path:
-    video_path = Path(directory) / document_name
+    video_path = safe_resolve_child(directory, document_name)
     if not video_path.exists():
         raise FileNotFoundError(f"Local video file not found for clipping: {document_name}")
 
     output_dir = Path(CHUNKS_DIR)
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = Path(document_name).stem
-    output_path = output_dir / f"{stem}_{int(start_time)}_{int(end_time)}.mp4"
+    stem = safe_filename(video_path.stem, default="clip")
+    output_path = output_dir / f"{stem}_{max(0, int(start_time))}_{max(0, int(end_time))}.mp4"
 
     with VideoFileClip(str(video_path)) as video:
         duration = float(video.duration or end_time)

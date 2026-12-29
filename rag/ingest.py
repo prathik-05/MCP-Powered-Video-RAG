@@ -1,12 +1,12 @@
-"""Ragie-free video & YouTube ingestion with overlapping sliding-window chunking."""
+"""Ragie-free video & YouTube ingestion with overlapping sliding-window chunking and re-embedding."""
 
 import logging
 import os
 from pathlib import Path
 
-from config import CHUNK_OVERLAP, CHUNK_SECONDS
+from config import CHUNK_OVERLAP, CHUNK_SECONDS, safe_filename, safe_resolve_child
 from rag.providers import analyze_video_file, embed_texts
-from rag.store import clear_index, upsert_document
+from rag.store import clear_index, get_all_chunks, replace_all_embeddings, upsert_document
 from utils.youtube_utils import fetch_youtube_transcript
 
 logger = logging.getLogger(__name__)
@@ -35,13 +35,15 @@ def chunk_segments(
             s_end = float(seg["end_time"])
             if texts and (s_end - w_start) > window_sec:
                 break
-            texts.append(seg["text"].strip())
-            w_end = max(w_end, s_end)
+            txt = str(seg.get("text", "")).strip()
+            if txt:
+                texts.append(txt)
+                w_end = max(w_end, s_end)
             j += 1
-        chunks.append({"start_time": w_start, "end_time": w_end, "text": " ".join(texts)})
+        if texts:
+            chunks.append({"start_time": w_start, "end_time": w_end, "text": " ".join(texts)})
         if j >= n:
             break
-        # Step back slightly to preserve cross-boundary context (overlap_sec)
         next_i = j
         target_start = max(w_start + 1.0, w_end - overlap_sec)
         while next_i > i + 1 and float(segs[next_i - 1]["start_time"]) >= target_start:
@@ -55,7 +57,7 @@ def ingest_video(video_path: str | Path, document_name: str | None = None) -> di
     path = Path(video_path)
     if not path.exists():
         raise FileNotFoundError(f"Video not found: {path}")
-    name = document_name or path.name
+    name = safe_filename(document_name or path.name)
 
     segments, provider = analyze_video_file(path)
     chunks = chunk_segments(segments)
@@ -73,7 +75,7 @@ def ingest_video(video_path: str | Path, document_name: str | None = None) -> di
 
 def ingest_youtube_url(url: str, title: str | None = None) -> dict:
     segments, default_name = fetch_youtube_transcript(url)
-    name = f"{title.strip()}.yt" if (title and title.strip()) else default_name
+    name = f"{safe_filename(title)}.yt" if (title and title.strip()) else default_name
     chunks = chunk_segments(segments)
     vectors, embed_model = embed_texts([c["text"] for c in chunks])
     count = upsert_document(
@@ -88,6 +90,18 @@ def ingest_youtube_url(url: str, title: str | None = None) -> dict:
     return {"document_name": name, "chunks": count, "provider": "youtube-captions", "embeddings": embed_model}
 
 
+def reembed_index() -> dict:
+    """Recompute dense embeddings for every chunk currently in the index."""
+    chunks = get_all_chunks()
+    if not chunks:
+        return {"chunks": 0, "embeddings": "none"}
+    vectors, embed_model = embed_texts([c["text"] for c in chunks])
+    if vectors is None:
+        raise RuntimeError("No embedding API key configured (GEMINI_API_KEY or OPENAI_API_KEY).")
+    count = replace_all_embeddings(vectors, embed_model)
+    return {"chunks": count, "embeddings": embed_model}
+
+
 def ingest_data(directory: str | Path, selected_files: list[str] | None = None) -> dict:
     directory = Path(directory)
     if not directory.exists():
@@ -95,13 +109,15 @@ def ingest_data(directory: str | Path, selected_files: list[str] | None = None) 
 
     files = sorted(f for f in os.listdir(directory) if f.lower().endswith(".mp4"))
     if selected_files is not None:
-        files = [f for f in files if f in selected_files]
+        allowed = {safe_filename(f) for f in selected_files}
+        files = [f for f in files if f in allowed]
 
     ingested, failed = [], []
     for fname in files:
         try:
-            info = ingest_video(directory / fname, document_name=fname)
-            logger.info(f"Indexed {fname}: {info['chunks']} chunks via {info['provider']}")
+            target = safe_resolve_child(directory, fname)
+            info = ingest_video(target, document_name=target.name)
+            logger.info(f"Indexed {target.name}: {info['chunks']} chunks via {info['provider']}")
             ingested.append(info)
         except Exception as e:
             logger.error(f"Failed {fname}: {e}")
@@ -109,4 +125,4 @@ def ingest_data(directory: str | Path, selected_files: list[str] | None = None) 
     return {"ingested": ingested, "failed": failed}
 
 
-__all__ = ["chunk_segments", "clear_index", "ingest_data", "ingest_video", "ingest_youtube_url"]
+__all__ = ["chunk_segments", "clear_index", "ingest_data", "ingest_video", "ingest_youtube_url", "reembed_index"]
