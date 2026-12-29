@@ -404,20 +404,133 @@ mark.qhl {
   margin: 0 auto;
 }
 
-/* Floating Glass Navigation Bar (indexed state) */
+/* Floating Glass Navigation Bar + Atmospheric Raycast Header (indexed state) */
 .compact-bar {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 20px 24px 24px;
+  border-radius: 16px;
+  margin-bottom: 16px;
+  background: var(--card);
+  box-shadow: var(--key-edge);
+  animation: rise 260ms var(--ease);
+}
+.compact-bar::before {
+  content: '';
+  position: absolute;
+  inset: -60% -10%;
+  background:
+    radial-gradient(46% 90% at 78% 12%, rgba(4, 63, 150, 0.56) 0%, rgba(20, 60, 163, 0.18) 46%, transparent 74%),
+    radial-gradient(32% 72% at 22% 90%, rgba(2, 25, 59, 0.72) 0%, transparent 72%);
+  pointer-events: none;
+  z-index: 0;
+}
+.compact-bar::after {
+  content: '';
+  position: absolute;
+  width: 44%;
+  height: 110px;
+  right: 8%;
+  top: 20%;
+  transform: rotate(-14deg);
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 99, 99, 0.28) 42%, rgba(99, 161, 255, 0.22) 72%, transparent 100%);
+  filter: blur(40px);
+  pointer-events: none;
+  z-index: 0;
+}
+.compact-bar > * { position: relative; z-index: 1; }
+.cmd-nav {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 12px;
-  padding: 10px 16px;
-  border-radius: 8px;
-  margin-bottom: 16px;
-  background: rgba(7, 8, 10, 0.72);
-  backdrop-filter: blur(48px);
-  border: 1px solid var(--border);
-  box-shadow: rgba(255, 255, 255, 0.05) 0px 1px 0px 0px inset;
   flex-wrap: wrap;
+}
+.cmd-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.cmd-title {
+  font: 400 clamp(24px, 3vw, 34px)/1.14 var(--sans);
+  letter-spacing: 0.004em;
+  color: var(--white);
+  margin: 0;
+}
+.cmd-sub {
+  font: 400 13px/1.4 var(--sans);
+  color: var(--ash);
+  margin: 4px 0 0;
+}
+.cmd-hint {
+  font: 400 11px/1 var(--mono);
+  color: var(--smoke);
+  border: 1px solid var(--border);
+  background: rgba(4, 5, 6, 0.55);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
+/* Tactile Overview Library & Storyboard Cards */
+.lib-card {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 18px;
+  background: var(--card);
+  box-shadow: var(--key-edge);
+  border-radius: 16px;
+  overflow: hidden;
+  padding: 12px;
+  margin-bottom: 12px;
+  align-items: center;
+  transition: box-shadow 160ms var(--ease);
+}
+.lib-card:hover { box-shadow: var(--key-shadow); }
+.lib-thumb { border-radius: 10px; overflow: hidden; border: 1px solid var(--slate); }
+.lib-meta { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-right: 6px; }
+.lib-name {
+  font: 500 17px/1.25 var(--sans);
+  color: var(--white);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lib-stats { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.lib-desc { font: 400 13px/1.5 var(--sans); color: var(--ash); margin: 0; }
+.story-card {
+  background: var(--card);
+  box-shadow: var(--key-edge);
+  border-radius: 12px;
+  overflow: hidden;
+  margin-bottom: 12px;
+  transition: box-shadow 160ms var(--ease);
+  animation: rise 240ms var(--ease);
+}
+.story-card:hover { box-shadow: var(--key-shadow); }
+.story-body { padding: 10px 12px 12px; }
+.story-text {
+  font: 400 12px/1.45 var(--sans);
+  color: var(--ash);
+  margin: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.kbd-eyebrow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 22px 0 10px;
+}
+.kbd-eyebrow .kicker { margin: 0; }
+@media (max-width: 640px) {
+  .lib-card { grid-template-columns: 1fr; gap: 12px; }
 }
 .kicker {
   font: 500 11px/1.2 var(--mono);
@@ -695,6 +808,30 @@ div[data-testid="stElementContainer"]:has(.file-row) { margin-bottom: 0 !importa
 )
 
 
+def _run_search(query_text: str, active_filter: list[str]) -> None:
+    """Execute query expansion, hybrid RRF retrieval, and anti-hallucination reasoning."""
+    try:
+        with st.spinner("Expanding query, searching segments, and reasoning..."):
+            candidates = retrieve_data(
+                query_text,
+                top_k=max(int(st.session_state.filter_top_k), 10),
+                min_score=float(st.session_state.filter_min_score),
+                document_names=active_filter,
+                mode=st.session_state.filter_mode,
+                expand=True,
+            )
+            res = answer_with_reasoning(query_text, candidates, history=st.session_state.history)
+        st.session_state.last_query = query_text
+        st.session_state.answer = res["answer"]
+        st.session_state.reasoning = res["reasoning"]
+        st.session_state.confidence = res["confidence"]
+        st.session_state.answer_provider = res["provider"]
+        st.session_state.results = res["chunks"][: int(st.session_state.filter_top_k)]
+        st.session_state.history.append({"query": query_text, "answer": res["answer"]})
+    except Exception as e:
+        st.error(f"Search failed: {e}")
+
+
 def render_timeline(results: list[dict]) -> None:
     max_t = max((float(r["end_time"]) for r in results), default=0.0)
     if max_t <= 0:
@@ -783,14 +920,23 @@ def main() -> None:
         doc_names = [d["document_name"] for d in indexed_docs]
         active_filter = [d for d in (st.session_state.filter_docs or doc_names) if d in doc_names] or doc_names
 
-        # Compact Apple-style Top Bar with Popover Icons (Add / Filters / Notes / Manage / Export)
+        # Atmospheric Raycast Command Center Header
+        mode_tag = "Hybrid RRF" if health["has_vectors"] else "BM25+"
         st.markdown(
             f'<div class="compact-bar">'
+            f'<div class="cmd-nav">'
             f'<span class="brand"><span class="brand-gem"></span>Video Intelligence</span>'
             f'<div class="chip-row">'
             f'<span class="pill mint">{health["total_docs"]} video{"s" if health["total_docs"] > 1 else ""}</span>'
             f'<span class="pill sky">{health["total_chunks"]} chunks</span>'
-            f'<span class="pill indigo">{"Hybrid RRF" if health["has_vectors"] else "BM25+"}</span>'
+            f'<span class="pill coral">{mode_tag}</span>'
+            f'</div></div>'
+            f'<div class="cmd-title-row">'
+            f'<div>'
+            f'<h2 class="cmd-title">Your shortcut to every moment.</h2>'
+            f'<p class="cmd-sub">Ask in plain English for timestamped answers, reasoning, and instant clip previews.</p>'
+            f'</div>'
+            f'<span class="cmd-hint">↵ Enter to ask</span>'
             f'</div></div>',
             unsafe_allow_html=True,
         )
@@ -893,26 +1039,79 @@ def main() -> None:
             if not query.strip():
                 st.warning("Type a question first.")
             else:
-                try:
-                    with st.spinner("Expanding query, searching segments, and reasoning..."):
-                        candidates = retrieve_data(
-                            query.strip(),
-                            top_k=max(int(st.session_state.filter_top_k), 10),
-                            min_score=float(st.session_state.filter_min_score),
-                            document_names=active_filter,
-                            mode=st.session_state.filter_mode,
-                            expand=True,
+                _run_search(query.strip(), active_filter)
+
+        # Rich Raycast Overview when idle (Quick Prompts + Library Cards + Storyboard Preview)
+        if not st.session_state.answer and not st.session_state.results:
+            st.markdown('<div class="kicker">Quick prompts</div>', unsafe_allow_html=True)
+            prompts = [
+                ("Summarize video", "Summarize every key moment with timestamps"),
+                ("What happens first?", "What happens first in the video?"),
+                ("Main highlights", "List all highlights with timestamps"),
+                ("Key details", "What are the most important details and facts?"),
+            ]
+            pcols = st.columns(4, gap="small")
+            for idx, (label, pq) in enumerate(prompts):
+                with pcols[idx]:
+                    if st.button(f"↗  {label}", key=f"qp_{idx}", use_container_width=True):
+                        _run_search(pq, active_filter)
+                        st.rerun()
+
+            all_chunks_view = get_all_chunks()
+            st.markdown(
+                f'<div class="kbd-eyebrow"><span class="kicker">Indexed library</span>'
+                f'<span class="pill">{len(indexed_docs)} source{"s" if len(indexed_docs) > 1 else ""}</span></div>',
+                unsafe_allow_html=True,
+            )
+            for doc in indexed_docs:
+                d_name = doc["document_name"]
+                doc_chunks = [c for c in all_chunks_view if c.get("document_name") == d_name]
+                sample_t = doc_chunks[0]["start_time"] if doc_chunks else 0.0
+                sample_url = doc_chunks[0].get("source_url", "") if doc_chunks else ""
+                sample_txt = (doc_chunks[0].get("text", "")[:180] + "…") if doc_chunks and len(doc_chunks[0].get("text", "")) > 180 else (doc_chunks[0].get("text", "") if doc_chunks else "Ready to search.")
+                d_dur = format_timestamp(doc["duration"])
+                thumb = _thumb_html(d_name, sample_t, sample_url, d_dur)
+                st.markdown(
+                    f'<div class="lib-card">'
+                    f'<div class="lib-thumb">{thumb}</div>'
+                    f'<div class="lib-meta">'
+                    f'<div class="lib-name">{_esc(d_name)}</div>'
+                    f'<div class="lib-stats">'
+                    f'<span class="pill mint">Indexed</span>'
+                    f'<span class="pill sky">{doc["chunks"]} scenes</span>'
+                    f'<span class="pill">{d_dur}</span>'
+                    f'</div>'
+                    f'<p class="lib-desc">{_esc(sample_txt)}</p>'
+                    f'</div></div>',
+                    unsafe_allow_html=True,
+                )
+
+            if all_chunks_view:
+                preview_chunks = all_chunks_view[:6]
+                st.markdown(
+                    f'<div class="kbd-eyebrow"><span class="kicker">Storyboard preview</span>'
+                    f'<span class="pill">{len(preview_chunks)} of {len(all_chunks_view)} scenes</span></div>',
+                    unsafe_allow_html=True,
+                )
+                scols = st.columns(3, gap="small")
+                for si, ch in enumerate(preview_chunks):
+                    ts_lbl = f"{format_timestamp(ch['start_time'])} – {format_timestamp(ch['end_time'])}"
+                    sthumb = _thumb_html(ch["document_name"], ch["start_time"], ch.get("source_url", ""), ts_lbl)
+                    with scols[si % 3]:
+                        st.markdown(
+                            f'<div class="story-card">'
+                            f'{sthumb}'
+                            f'<div class="story-body">'
+                            f'<p class="story-text">{_esc(ch.get("text", ""))}</p>'
+                            f'</div></div>',
+                            unsafe_allow_html=True,
                         )
-                        res = answer_with_reasoning(query.strip(), candidates, history=st.session_state.history)
-                    st.session_state.last_query = query.strip()
-                    st.session_state.answer = res["answer"]
-                    st.session_state.reasoning = res["reasoning"]
-                    st.session_state.confidence = res["confidence"]
-                    st.session_state.answer_provider = res["provider"]
-                    st.session_state.results = res["chunks"][: int(st.session_state.filter_top_k)]
-                    st.session_state.history.append({"query": query.strip(), "answer": res["answer"]})
-                except Exception as e:
-                    st.error(f"Search failed: {e}")
+        else:
+            if st.button("← Overview", key="back_overview"):
+                st.session_state.answer = ""
+                st.session_state.reasoning = ""
+                st.session_state.results = []
+                st.rerun()
 
         # Reasoned Answer Card
         if st.session_state.answer:
