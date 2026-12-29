@@ -4,5 +4,7 @@ __pycache__/
 
 videos/
 video_chunks/
+notes/
+index/
 
 *.mp4

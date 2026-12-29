@@ -8,5 +8,6 @@ venv/
 videos/
 video_chunks/
 notes/
+index/
 *.mp4
 *.ipynb

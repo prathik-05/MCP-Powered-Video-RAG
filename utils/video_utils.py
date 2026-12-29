@@ -1,83 +1,50 @@
+"""Video clip cutting (MoviePy 1.x & 2.x compatible) + timestamp formatting."""
+
 import logging
 from pathlib import Path
 
 try:
-    # MoviePy 2.x API
     from moviepy import VideoFileClip
     _MOVIEPY_V2 = True
 except ImportError:
-    # MoviePy 1.x fallback
     from moviepy.editor import VideoFileClip
     _MOVIEPY_V2 = False
 
-from config import (
-    VIDEOS_DIR,
-    CHUNKS_DIR,
-    VIDEO_PADDING
-)
-
-logging.basicConfig(level=logging.INFO)
+from config import CHUNKS_DIR, VIDEO_PADDING, VIDEOS_DIR
 
 logger = logging.getLogger(__name__)
 
 
-def chunk_video(
-        document_name,
-        start_time,
-        end_time,
-        directory=VIDEOS_DIR
-):
+def format_timestamp(seconds: float) -> str:
+    s = max(0, int(round(seconds)))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m:02d}:{sec:02d}"
 
+
+def chunk_video(
+    document_name: str,
+    start_time: float,
+    end_time: float,
+    directory: str = VIDEOS_DIR,
+) -> Path:
     video_path = Path(directory) / document_name
+    if not video_path.exists():
+        raise FileNotFoundError(f"Local video file not found for clipping: {document_name}")
 
     output_dir = Path(CHUNKS_DIR)
-
-    output_dir.mkdir(exist_ok=True)
-
-    clip_name = (
-        f"{document_name}_"
-        f"{int(start_time)}_"
-        f"{int(end_time)}.mp4"
-    )
-
-    output_path = output_dir / clip_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = Path(document_name).stem
+    output_path = output_dir / f"{stem}_{int(start_time)}_{int(end_time)}.mp4"
 
     with VideoFileClip(str(video_path)) as video:
+        duration = float(video.duration or end_time)
+        t0 = max(0.0, float(start_time) - VIDEO_PADDING)
+        t1 = min(duration, float(end_time) + VIDEO_PADDING)
+        if t1 <= t0:
+            raise ValueError(f"Invalid clip window: {t0:.1f}s – {t1:.1f}s")
+        clip = video.subclipped(t0, t1) if _MOVIEPY_V2 else video.subclip(t0, t1)
+        clip.write_videofile(str(output_path), codec="libx264", audio_codec="aac", logger=None)
 
-        duration = video.duration
-
-        padding = VIDEO_PADDING
-
-        start_time = max(
-            0,
-            start_time - padding
-        )
-
-        end_time = min(
-            duration,
-            end_time + padding
-        )
-
-        if _MOVIEPY_V2:
-            clip = video.subclipped(
-                start_time,
-                end_time
-            )
-        else:
-            clip = video.subclip(
-                start_time,
-                end_time
-            )
-
-        clip.write_videofile(
-            str(output_path),
-            codec="libx264",
-            audio_codec="aac",
-            logger=None
-        )
-
-    logger.info(
-        f"Clip saved: {output_path}"
-    )
-
+    logger.info(f"Clip saved: {output_path}")
     return output_path

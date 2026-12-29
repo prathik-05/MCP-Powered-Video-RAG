@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=user . $HOME/app
-RUN mkdir -p $HOME/app/videos $HOME/app/video_chunks $HOME/app/notes
+RUN mkdir -p $HOME/app/videos $HOME/app/video_chunks $HOME/app/notes $HOME/app/index
 
 EXPOSE 8501
 

@@ -1,7 +1,9 @@
-# MCP-Powered Video RAG — Deployment Requirements
+# MCP-Powered Video Intelligence — Ragie-Free Requirements
 streamlit>=1.35.0
-ragie>=1.9.0
+google-genai>=1.0.0
 openai>=1.0.0
+youtube-transcript-api>=0.6.2
+numpy>=1.26.0
 python-dotenv>=1.1.0
 moviepy>=1.0.3
 yt-dlp>=2024.0.0

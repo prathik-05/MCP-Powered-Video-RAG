@@ -1,189 +1,82 @@
-import os
-import time
-import json
+"""Hybrid BM25 + dense cosine retrieval (RRF) and grounded LLM Q&A with timestamp citations."""
+
 import logging
 
-from dotenv import load_dotenv
-from ragie import Ragie
-
-from config import (
-    DEFAULT_TOP_K,
-    DEFAULT_MIN_SCORE
-)
-
-load_dotenv()
-
-logging.basicConfig(level=logging.INFO)
+from config import DEFAULT_MIN_SCORE, DEFAULT_TOP_K
+from rag.providers import embed_texts, generate_text
+from rag.store import search_hybrid
+from utils.video_utils import format_timestamp
 
 logger = logging.getLogger(__name__)
 
-ragie = Ragie(
-    auth=os.getenv("RAGIE_API_KEY") or ""
-)
-
-
-def expand_query(query):
-
-    # Returning only one query prevents hitting
-    # Ragie rate limit (10 requests per minute)
-    return [query]
-
 
 def retrieve_data(
-        query,
-        top_k=DEFAULT_TOP_K,
-        min_score=DEFAULT_MIN_SCORE,
-        document_names=None
-):
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+    min_score: float = DEFAULT_MIN_SCORE,
+    document_names: list[str] | None = None,
+) -> list[dict]:
+    if not query.strip():
+        return []
 
-    logger.info(f"Retrieving query: {query}")
+    vectors, embed_model = embed_texts([query])
+    q_vec = vectors[0] if vectors else None
 
-    all_chunks = []
-
-    for q in expand_query(query):
-
-        try:
-
-            retrieval = ragie.retrievals.retrieve(
-                request={
-                    "query": q,
-                    "top_k": top_k,
-                    "rerank": True
-                }
-            )
-
-            all_chunks.extend(
-                retrieval.scored_chunks
-            )
-
-            time.sleep(1)
-
-        except Exception as e:
-
-            logger.error(
-                f"Retrieval failed: {e}"
-            )
-
-            return []
-
-    results = []
-
-    for chunk in all_chunks:
-
-        score = getattr(chunk, "score", 0)
-
-        doc = getattr(
-            chunk,
-            "document_name",
-            None
-        )
-
-        if document_names and doc not in document_names:
-            continue
-
-        start = (
-            chunk.metadata or {}
-        ).get("start_time")
-
-        end = (
-            chunk.metadata or {}
-        ).get("end_time")
-
-        if start is None or end is None:
-            continue
-
-        text = chunk.text
-
-        try:
-
-            data = json.loads(text)
-
-            text = data.get(
-                "video_description",
-                text
-            )
-
-        except:
-            pass
-
-        results.append({
-            "document_name": doc,
-            "text": text,
-            "start_time": float(start),
-            "end_time": float(end),
-            "score": score
-        })
-
-    results.sort(
-        key=lambda x: (
-            x["document_name"],
-            x["start_time"]
-        )
+    results = search_hybrid(
+        query=query,
+        query_vector=q_vec,
+        query_embed_model=embed_model,
+        top_k=top_k,
+        min_score=min_score,
+        document_names=document_names,
     )
+    if not results and min_score > 0:
+        results = search_hybrid(
+            query=query,
+            query_vector=q_vec,
+            query_embed_model=embed_model,
+            top_k=min(top_k, 5),
+            min_score=0.0,
+            document_names=document_names,
+        )
+    return results
 
-    filtered = [
-        r for r in results
-        if r["score"] >= min_score
+
+def answer_question(
+    query: str,
+    chunks: list[dict],
+    history: list[dict] | None = None,
+) -> tuple[str, str]:
+    """Synthesize a concise, strictly grounded answer with [MM:SS] citations."""
+    if not chunks:
+        return "No matching segments were found in the indexed videos.", "none"
+
+    context_lines = []
+    for i, c in enumerate(chunks, 1):
+        ts = f"{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}"
+        context_lines.append(f"[{i}] {c['document_name']} ({ts}):\n{c['text']}")
+    context = "\n\n".join(context_lines)
+
+    hist_text = ""
+    if history:
+        recent = history[-3:]
+        hist_text = "Recent conversation:\n" + "\n".join(
+            f"Q: {h['query']}\nA: {h.get('answer', '')[:300]}" for h in recent
+        ) + "\n\n"
+
+    system = (
+        "You are a precise video research assistant. Answer ONLY using the provided video segments. "
+        "Cite exact timestamps inline like [MM:SS] and reference the video name when multiple videos appear. "
+        "If the context does not contain the answer, say so clearly without guessing."
+    )
+    user = f"{hist_text}Video segments:\n{context}\n\nQuestion: {query}\n\nWrite a clear, direct answer."
+    ans, provider = generate_text(system, user, temperature=0.15)
+    if ans:
+        return ans, provider
+
+    # Clean extractive fallback when no LLM API key is configured
+    bullets = [
+        f"- **{c['document_name']} [{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}]**: {c['text'][:260]}"
+        for c in chunks[:4]
     ]
-
-    if not filtered:
-
-        logger.warning(
-            "No strong matches, using fallback results"
-        )
-
-        filtered = results[:6]
-
-    seen = set()
-
-    cleaned = []
-
-    for r in filtered:
-
-        key = (
-            r["document_name"],
-            int(r["start_time"])
-        )
-
-        if key in seen:
-            continue
-
-        seen.add(key)
-
-        cleaned.append(r)
-
-    merged = []
-
-    for r in cleaned:
-
-        if not merged:
-
-            merged.append(r)
-
-            continue
-
-        last = merged[-1]
-
-        if (
-            r["document_name"] == last["document_name"]
-            and r["start_time"] <= last["end_time"]
-        ):
-
-            last["end_time"] = max(
-                last["end_time"],
-                r["end_time"]
-            )
-
-            if len(r["text"]) > len(last["text"]):
-
-                last["text"] = r["text"]
-
-        else:
-
-            merged.append(r)
-
-    logger.info(
-        f"Returning {len(merged)} segments"
-    )
-
-    return merged[:8]
+    return "Top matching segments (set GEMINI_API_KEY, GROQ_API_KEY, or OPENAI_API_KEY for synthesized answers):\n\n" + "\n".join(bullets), "extractive"

@@ -1,16 +1,17 @@
 [project]
 name = "mcp-video-rag"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "Ragie-free hybrid Video RAG & MCP intelligence platform (Gemini / Groq / OpenAI + BM25 + RRF)"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
-    "ipykernel>=6.29.5",
+    "google-genai>=1.0.0",
     "mcp>=1.9.4",
-    "moviepy>=2.2.1",
+    "moviepy>=1.0.3",
+    "numpy>=1.26.0",
     "openai>=1.0.0",
     "python-dotenv>=1.1.0",
-    "ragie>=1.9.0",
     "streamlit>=1.35.0",
+    "youtube-transcript-api>=0.6.2",
     "yt-dlp>=2024.0.0",
 ]

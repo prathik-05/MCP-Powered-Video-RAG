@@ -1,84 +1,95 @@
+"""FastMCP server exposing Ragie-free hybrid Video RAG tools."""
+
+from datetime import datetime
+
 from mcp.server.fastmcp import FastMCP
+
 from pipeline import (
-    ingest_data,
-    retrieve_data,
+    answer_question,
     chunk_video,
-    generate_notes
+    clear_index,
+    generate_notes,
+    ingest_data,
+    ingest_youtube_url,
+    list_documents,
+    retrieve_data,
 )
 
-mcp = FastMCP("ragie")
+mcp = FastMCP("video-rag")
+
 
 @mcp.tool()
-def ingest_data_tool(directory: str, replace: bool = False) -> None:
-    """
-    Loads data from a directory into the Ragie index. Wait until the data is fully ingested before continuing.
-
-    Args:
-        directory (str): The directory to load data from.
-        replace (bool): If True, clears the index before ingesting. If False (default), appends.
-
-    Returns:
-        str: A message indicating that the data was loaded successfully.
-    """
+def ingest_data_tool(directory: str, replace: bool = False) -> str:
+    """Index all MP4 videos from a directory into the local hybrid BM25 + vector store."""
     try:
         if replace:
             clear_index()
-        ingest_data(directory)
-        return "Data loaded successfully"   
+        summary = ingest_data(directory)
+        ok = [f"{x['document_name']} ({x['chunks']} chunks via {x['provider']})" for x in summary["ingested"]]
+        bad = [f"{n}: {e}" for n, e in summary["failed"]]
+        parts = []
+        if ok:
+            parts.append("Indexed: " + ", ".join(ok))
+        if bad:
+            parts.append("Failed: " + " | ".join(bad))
+        return "\n".join(parts) or "No MP4 files found."
     except Exception as e:
-        return f"Failed to load data: {str(e)}"
+        return f"Failed to index videos: {e}"
+
+
+@mcp.tool()
+def ingest_youtube_tool(url: str, title: str | None = None) -> str:
+    """Instantly index a YouTube video's timestamped captions (no MP4 download required)."""
+    try:
+        info = ingest_youtube_url(url, title=title)
+        return f"Indexed {info['document_name']}: {info['chunks']} chunks ({info['embeddings']})."
+    except Exception as e:
+        return f"Failed to index YouTube URL: {e}"
+
+
+@mcp.tool()
+def list_indexed_videos_tool() -> list[dict]:
+    """List all indexed videos with chunk counts, durations, and source providers."""
+    return list_documents()
+
 
 @mcp.tool()
 def retrieve_data_tool(
     query: str,
-    min_score: float | None = None,
-    top_k: int = 15,
+    min_score: float = 0.0,
+    top_k: int = 8,
     document_names: list[str] | None = None,
 ) -> list[dict]:
-    """
-    Retrieves data from the Ragie index across all ingested videos (cross-video reasoning).
-    Returns a list of dicts with: text, document_name, start_time, end_time, score.
-    Use min_score to drop low-relevance chunks; use document_names to limit to specific videos.
-
-    Args:
-        query (str): The query to retrieve data from the Ragie index.
-        min_score (float | None): Minimum relevance score (optional). Chunks below this are excluded.
-        top_k (int): Maximum number of chunks to return. Default 15.
-        document_names (list[str] | None): Limit to these video file names. None = all videos.
-
-    Returns:
-        list[dict]: The retrieved data with citations (document_name, start_time, end_time).
-    """
+    """Run hybrid BM25 + semantic cosine retrieval (RRF) across indexed videos."""
     try:
-        content = retrieve_data(
-            query,
-            top_k=top_k,
-            min_score=min_score,
-            document_names=document_names,
-        )
-        return content
+        return retrieve_data(query, top_k=top_k, min_score=min_score, document_names=document_names)
     except Exception as e:
         return [{"error": str(e)}]
 
+
+@mcp.tool()
+def answer_question_tool(
+    query: str,
+    top_k: int = 8,
+    document_names: list[str] | None = None,
+) -> dict:
+    """Retrieve matching video segments and synthesize a grounded answer with [MM:SS] citations."""
+    try:
+        chunks = retrieve_data(query, top_k=top_k, document_names=document_names)
+        answer, provider = answer_question(query, chunks)
+        return {"answer": answer, "provider": provider, "sources": chunks}
+    except Exception as e:
+        return {"error": str(e)}
+
+
 @mcp.tool()
 def show_video_tool(document_name: str, start_time: float, end_time: float) -> str:
-    """
-    Creates and saves a video chunk based on the document name, start time, and end time of the chunk.
-    Returns a message indicating that the video chunk was created successfully.
-
-    Args:
-        document_name (str): The name of the document the chunk belongs to
-        start_time (float): The start time of the chunk
-        end_time (float): The end time of the chunk
-
-    Returns:
-        str: A message indicating that the video chunk was created successfully
-    """
+    """Cut and save a video clip from a local MP4 between start_time and end_time (seconds)."""
     try:
-        chunk_video(document_name, start_time, end_time)
-        return "Video chunk created successfully"
+        path = chunk_video(document_name, start_time, end_time)
+        return f"Video clip created: {path}"
     except Exception as e:
-        return f"Failed to create video chunk: {str(e)}"
+        return f"Failed to create video clip: {e}"
 
 
 @mcp.tool()
@@ -88,39 +99,16 @@ def generate_notes_tool(
     min_score: float = 0.0,
     output_path: str | None = None,
 ) -> str:
-    """
-    Generate structured notes from video content and save to a downloadable file.
-    Optionally limit to specific videos via document_names.
-    Notes are grounded in retrieved chunks only (low hallucination).
-
-    Args:
-        query_or_topic (str): Topic or question to generate notes about (used for retrieval).
-        document_names (list[str] | None): Limit to these video file names. None = all videos.
-        min_score (float): Minimum relevance score for chunks. Default 0.0.
-        output_path (str | None): File path to save notes (e.g. "notes/my_notes.md").
-            If None, saves to notes/notes_<timestamp>.md in the project directory.
-
-    Returns:
-        str: Confirmation with file path and the notes content.
-    """
+    """Generate structured grounded Markdown notes with timestamps and save to disk."""
     try:
-        from datetime import datetime
-
         if output_path is None:
-            safe_topic = "".join(c if c.isalnum() or c in " -_" else "_" for c in query_or_topic[:30])
+            safe = "".join(c if c.isalnum() or c in " -_" else "_" for c in query_or_topic[:30]).strip() or "topic"
             ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            output_path = f"notes/notes_{safe_topic}_{ts}.md"
-        return generate_notes(
-            query_or_topic,
-            document_names=document_names,
-            min_score=min_score,
-            top_k=20,
-            output_path=output_path,
-        )
+            output_path = f"notes/notes_{safe}_{ts}.md"
+        return generate_notes(query_or_topic, document_names=document_names, min_score=min_score, output_path=output_path)
     except Exception as e:
-        return f"Failed to generate notes: {str(e)}"
+        return f"Failed to generate notes: {e}"
 
 
-# Run the server locally
 if __name__ == "__main__":
-    mcp.run(transport='stdio')
+    mcp.run()
