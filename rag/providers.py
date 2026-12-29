@@ -18,6 +18,7 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 _GEMINI_BASE = "https://generativelanguage.googleapis.com"
+_GEMINI_GEN_MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash")
 
 
 def _get_secret(name: str) -> str:
@@ -44,7 +45,7 @@ def get_api_keys() -> dict[str, str]:
 def get_provider_status() -> dict[str, str]:
     keys = get_api_keys()
     if keys["gemini"]:
-        video = "Gemini 2.5 Flash (audio+visual)"
+        video = "Gemini Flash-Lite (audio+visual)"
     elif keys["groq"]:
         video = "Groq Whisper v3-turbo"
     elif keys["openai"]:
@@ -60,7 +61,7 @@ def get_provider_status() -> dict[str, str]:
         embed = "BM25 lexical only"
 
     if keys["gemini"]:
-        llm = "Gemini 2.5 Flash"
+        llm = "Gemini Flash-Lite"
     elif keys["groq"]:
         llm = "Groq Llama 3.3 70B"
     elif keys["openai"]:
@@ -173,7 +174,66 @@ def _gemini_upload_file(video_path: Path, api_key: str) -> tuple[str, str]:
     return name, uri
 
 
-def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
+def _discover_gemini_flash_models(api_key: str) -> list[str]:
+    """Query Google's live model list as a fallback if hardcoded model names are retired."""
+    try:
+        data = _http_json("GET", f"{_GEMINI_BASE}/v1beta/models?key={api_key}", timeout=20)
+        names = []
+        for m in data.get("models", []):
+            methods = m.get("supportedGenerationMethods") or []
+            raw_name = str(m.get("name", "")).removeprefix("models/")
+            if "generateContent" in methods and "flash" in raw_name.lower() and "tts" not in raw_name.lower() and "image" not in raw_name.lower():
+                names.append(raw_name)
+        return sorted(names, reverse=True)[:4]
+    except Exception:
+        return []
+
+
+def _gemini_generate_with_fallback(api_key: str, body: dict, timeout: int = 180) -> tuple[dict, str]:
+    tried = list(_GEMINI_GEN_MODELS)
+    last_err = None
+    for model in tried:
+        try:
+            resp = _retry(
+                lambda m=model: _http_json(
+                    "POST",
+                    f"{_GEMINI_BASE}/v1beta/models/{m}:generateContent?key={api_key}",
+                    body=body,
+                    timeout=timeout,
+                )
+            )
+            return resp, model
+        except Exception as e:
+            last_err = e
+            low = str(e).lower()
+            if "404" in low or "no longer available" in low or "not found" in low:
+                logger.warning(f"Gemini model {model} unavailable, trying next fallback...")
+                continue
+            raise
+
+    # If all known names 404'd, discover active Flash models dynamically from Google
+    for model in _discover_gemini_flash_models(api_key):
+        if model in tried:
+            continue
+        try:
+            resp = _retry(
+                lambda m=model: _http_json(
+                    "POST",
+                    f"{_GEMINI_BASE}/v1beta/models/{m}:generateContent?key={api_key}",
+                    body=body,
+                    timeout=timeout,
+                )
+            )
+            return resp, model
+        except Exception as e:
+            last_err = e
+            if "404" in str(e).lower() or "not found" in str(e).lower():
+                continue
+            raise
+    raise last_err or RuntimeError("No available Gemini Flash model found for this API key.")
+
+
+def _analyze_with_gemini(video_path: Path, api_key: str) -> tuple[list[dict], str]:
     name, uri = _gemini_upload_file(video_path, api_key)
     try:
         prompt = (
@@ -194,14 +254,7 @@ def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
             ],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
         }
-        resp = _retry(
-            lambda: _http_json(
-                "POST",
-                f"{_GEMINI_BASE}/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
-                body=body,
-                timeout=180,
-            )
-        )
+        resp, used_model = _gemini_generate_with_fallback(api_key, body, timeout=180)
         candidates = resp.get("candidates") or []
         parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
         raw = "".join(p.get("text", "") for p in parts).strip() or "[]"
@@ -213,7 +266,7 @@ def _analyze_with_gemini(video_path: Path, api_key: str) -> list[dict]:
             end = max(float(item.get("end_time", start + 15.0)), start + 1.0)
             if txt:
                 segments.append({"start_time": start, "end_time": end, "text": txt})
-        return segments
+        return segments, used_model
     finally:
         if name:
             try:
@@ -309,9 +362,9 @@ def analyze_video_file(video_path: Path) -> tuple[list[dict], str]:
 
     if keys["gemini"]:
         try:
-            segs = _analyze_with_gemini(video_path, keys["gemini"])
+            segs, used_model = _analyze_with_gemini(video_path, keys["gemini"])
             if segs:
-                return segs, "gemini-2.5-flash"
+                return segs, used_model
         except Exception as e:
             logger.warning(f"Gemini video analysis failed: {e}")
             errors.append(_human_error("Gemini", e))
@@ -399,19 +452,12 @@ def generate_text(system_prompt: str, user_prompt: str, temperature: float = 0.2
                 "contents": [{"parts": [{"text": user_prompt}]}],
                 "generationConfig": {"temperature": temperature},
             }
-            resp = _retry(
-                lambda: _http_json(
-                    "POST",
-                    f"{_GEMINI_BASE}/v1beta/models/gemini-2.5-flash:generateContent?key={keys['gemini']}",
-                    body=body,
-                    timeout=90,
-                )
-            )
+            resp, used_model = _gemini_generate_with_fallback(keys["gemini"], body, timeout=90)
             candidates = resp.get("candidates") or []
             parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
             text = "".join(p.get("text", "") for p in parts).strip()
             if text:
-                return text, "gemini-2.5-flash"
+                return text, used_model
         except Exception as e:
             logger.warning(f"Gemini generation failed: {_human_error('Gemini', e)}")
 

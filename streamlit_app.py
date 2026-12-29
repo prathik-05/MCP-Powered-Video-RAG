@@ -354,7 +354,9 @@ mark.qhl {
   text-transform: uppercase !important;
   letter-spacing: 0.05em !important;
 }
-[data-testid="stFileUploaderDropzone"] button {
+/* Target ONLY the Browse/Upload button — never the uploaded file's remove/× button! */
+[data-testid="stFileUploaderDropzone"] > span > button,
+[data-testid="stFileUploaderDropzone"] > button {
   position: relative !important;
   width: 68px !important;
   height: 68px !important;
@@ -374,8 +376,10 @@ mark.qhl {
   justify-content: center !important;
   transition: transform 200ms var(--ease), background-color 200ms var(--ease), border-color 200ms var(--ease) !important;
 }
-[data-testid="stFileUploaderDropzone"] button > * { display: none !important; }
-[data-testid="stFileUploaderDropzone"] button::after {
+[data-testid="stFileUploaderDropzone"] > span > button > *,
+[data-testid="stFileUploaderDropzone"] > button > * { display: none !important; }
+[data-testid="stFileUploaderDropzone"] > span > button::after,
+[data-testid="stFileUploaderDropzone"] > button::after {
   content: '+';
   position: absolute !important;
   inset: 0 !important;
@@ -385,10 +389,38 @@ mark.qhl {
   font: 300 28px/1 var(--sans);
   color: var(--mist);
 }
-[data-testid="stFileUploaderDropzone"] button:hover {
+[data-testid="stFileUploaderDropzone"] > span > button:hover,
+[data-testid="stFileUploaderDropzone"] > button:hover {
   background: var(--ember) !important;
   border-color: var(--coral) !important;
   transform: scale(1.05) !important;
+}
+/* Ensure uploaded file remove/× buttons stay clean and never get turned into + */
+[data-testid="stFileUploaderFile"] button,
+[data-testid="stFileUploaderDeleteBtn"] button,
+[data-testid="stFileUploaderFileData"] button {
+  width: auto !important;
+  height: auto !important;
+  min-width: 28px !important;
+  min-height: 28px !important;
+  padding: 4px !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  font-size: 14px !important;
+  line-height: 1 !important;
+}
+[data-testid="stFileUploaderFile"] button::after,
+[data-testid="stFileUploaderDeleteBtn"] button::after,
+[data-testid="stFileUploaderFileData"] button::after {
+  content: none !important;
+  display: none !important;
+}
+[data-testid="stFileUploaderFile"] button > *,
+[data-testid="stFileUploaderDeleteBtn"] button > *,
+[data-testid="stFileUploaderFileData"] button > * {
+  display: inline-flex !important;
 }
 
 /* Pending-upload prompt card (tactile warm tint) */
