@@ -4,6 +4,7 @@ import html
 import json
 import logging
 import re
+import time
 from functools import lru_cache
 
 from config import DEFAULT_MIN_SCORE, DEFAULT_TOP_K
@@ -128,12 +129,83 @@ def retrieve_data(
     return (filtered or ranked)[:top_k]
 
 
+_OUTCOME_QUERY_TERMS = frozenset({
+    "final", "result", "results", "outcome", "winner", "won", "score", "scores", "total",
+    "summary", "summarize", "conclusion", "end", "ending", "decided", "resolved", "answer",
+    "goal", "goals", "penalty", "champion", "last",
+})
+_OUTCOME_TEXT_TERMS = frozenset({
+    "final", "result", "outcome", "winner", "won", "score", "scored", "total", "conclusion",
+    "decided", "resolved", "penalty", "summary", "celebrat", "trophy", "finish", "verdict",
+})
+_FILLER_TERMS = (
+    "subscribe", "sponsored", "brought to you", "like and share", "ad on a",
+    "advertisement", "promo", "fifa+ ad", "link in description", "trailer",
+)
+
+
+def _outcome_rerank(query: str, chunks: list[dict]) -> tuple[list[dict], list[dict], float]:
+    """Boost final-outcome metadata & penalize filler/ads; return (reranked, per_chunk_trace, ms)."""
+    t0 = time.perf_counter()
+    q_tokens = set(tokenize(query, stem=False))
+    outcome_query = bool(q_tokens & _OUTCOME_QUERY_TERMS)
+
+    max_end_by_doc: dict[str, float] = {}
+    for c in chunks:
+        dn = c.get("document_name", "")
+        max_end_by_doc[dn] = max(max_end_by_doc.get(dn, 0.0), float(c.get("end_time", 0.0)))
+
+    reranked = []
+    trace_rows = []
+    for c in chunks:
+        raw = float(c.get("score", 0.0))
+        text_l = (c.get("text") or "").lower()
+        dn = c.get("document_name", "")
+        doc_end = max(max_end_by_doc.get(dn, 0.0), 1.0)
+        rel_pos = min(max(float(c.get("end_time", 0.0)) / doc_end, 0.0), 1.0)
+
+        boost = 0.0
+        notes = []
+        if any(f in text_l for f in _FILLER_TERMS):
+            boost -= 0.14
+            notes.append("filler_penalty")
+        if outcome_query:
+            if any(t in text_l for t in _OUTCOME_TEXT_TERMS):
+                boost += 0.08
+                notes.append("outcome_terms")
+            if rel_pos >= 0.65 and "filler_penalty" not in notes:
+                boost += 0.05
+                notes.append("late_outcome_pos")
+        new_score = round(min(max(raw + boost, 0.0), 1.0), 4)
+        item = dict(c)
+        item["raw_score"] = round(raw, 4)
+        item["outcome_boost"] = round(boost, 4)
+        item["score"] = new_score
+        reranked.append(item)
+        trace_rows.append({
+            "doc": dn,
+            "ts": f"{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}",
+            "match_type": c.get("match_type", "lexical"),
+            "raw_score": round(raw, 4),
+            "outcome_boost": round(boost, 4),
+            "rerank_score": new_score,
+            "signals": notes or ["base"],
+        })
+
+    reranked.sort(key=lambda x: -x["score"])
+    trace_rows.sort(key=lambda x: -x["rerank_score"])
+    ms = round((time.perf_counter() - t0) * 1000, 2)
+    return reranked, trace_rows, ms
+
+
 def answer_with_reasoning(
     query: str,
     chunks: list[dict],
     history: list[dict] | None = None,
+    retrieve_ms: float | None = None,
 ) -> dict:
-    """Rerank candidate chunks, verify evidence (anti-hallucination), and return answer + reasoning + filtered chunks."""
+    """Rerank with outcome metadata, verify evidence (anti-hallucination), and emit a full stage trace."""
+    t_total = time.perf_counter()
     if not chunks:
         return {
             "answer": "No matching segments were found in the indexed videos.",
@@ -141,11 +213,25 @@ def answer_with_reasoning(
             "confidence": "low",
             "provider": "none",
             "chunks": [],
+            "trace": {
+                "retrieve_ms": round(retrieve_ms or 0.0, 1),
+                "rerank_ms": 0.0,
+                "select_ms": 0.0,
+                "generate_ms": 0.0,
+                "total_ms": round((time.perf_counter() - t_total) * 1000 + (retrieve_ms or 0.0), 1),
+                "provider": "none",
+                "candidates": 0,
+                "selected_count": 0,
+                "excluded_count": 0,
+                "items": [],
+            },
         }
+
+    reranked, rerank_trace, rerank_ms = _outcome_rerank(query, chunks)
 
     context_lines = [
         f"[{i}] {c['document_name']} ({format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}):\n{c['text']}"
-        for i, c in enumerate(chunks, 1)
+        for i, c in enumerate(reranked, 1)
     ]
     context = "\n\n".join(context_lines)
 
@@ -165,44 +251,77 @@ def answer_with_reasoning(
         '- "relevant_indices": array of 1-based integers of ALL segments that genuinely help answer the question (ordered most relevant first)'
     )
     user = f"{hist_text}Candidate segments:\n{context}\n\nQuestion: {query}"
+    t_gen = time.perf_counter()
     raw, provider = generate_text(system, user, temperature=0.1)
+    gen_ms = round((time.perf_counter() - t_gen) * 1000, 1)
+
+    t_sel = time.perf_counter()
+    selected = reranked
+    selected_idx_set = set(range(1, len(reranked) + 1))
+    answer_txt = ""
+    reasoning_txt = ""
+    conf = "medium"
 
     if raw and provider != "extractive":
         data = _extract_json(raw, dict)
         if data is not None:
             try:
-                idxs = [int(i) for i in data.get("relevant_indices", []) if 1 <= int(i) <= len(chunks)]
-                selected = [chunks[i - 1] for i in dict.fromkeys(idxs)] if idxs else chunks
+                idxs = [int(i) for i in data.get("relevant_indices", []) if 1 <= int(i) <= len(reranked)]
+                if idxs:
+                    dedup = list(dict.fromkeys(idxs))
+                    selected = [reranked[i - 1] for i in dedup]
+                    selected_idx_set = set(dedup)
                 conf = str(data.get("confidence", "medium")).lower()
                 if conf not in ("high", "medium", "low"):
                     conf = "medium"
-                return {
-                    "answer": str(data.get("answer", "")).strip() or "No direct answer found in the indexed segments.",
-                    "reasoning": str(data.get("reasoning", "")).strip(),
-                    "confidence": conf,
-                    "provider": provider,
-                    "chunks": selected,
-                }
+                answer_txt = str(data.get("answer", "")).strip() or "No direct answer found in the indexed segments."
+                reasoning_txt = str(data.get("reasoning", "")).strip()
             except Exception:
-                pass
-        return {
-            "answer": raw.strip(),
-            "reasoning": "Synthesized directly from the top retrieved segments.",
-            "confidence": "medium",
-            "provider": provider,
-            "chunks": chunks,
-        }
+                answer_txt = raw.strip()
+                reasoning_txt = "Synthesized directly from the reranked segments."
+        else:
+            answer_txt = raw.strip()
+            reasoning_txt = "Synthesized directly from the reranked segments."
+    else:
+        bullets = [
+            f"- **{c['document_name']} [{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}]** ({c.get('match_type', 'lexical')}): {c['text'][:240]}"
+            for c in reranked[:5]
+        ]
+        answer_txt = "Top matching segments (configure a free Gemini or Groq key for reasoned synthesis):\n\n" + "\n".join(bullets)
+        reasoning_txt = "Outcome-aware rerank + stemmed BM25/hybrid (no active LLM key for synthesis)."
+        conf = "low"
+        provider = "extractive"
 
-    bullets = [
-        f"- **{c['document_name']} [{format_timestamp(c['start_time'])}–{format_timestamp(c['end_time'])}]** ({c.get('match_type', 'lexical')}): {c['text'][:240]}"
-        for c in chunks[:5]
-    ]
+    sel_ms = round((time.perf_counter() - t_sel) * 1000, 2)
+    trace_items = []
+    for i, row in enumerate(rerank_trace, 1):
+        included = i in selected_idx_set
+        trace_items.append({
+            **row,
+            "idx": i,
+            "status": "included" if included else "excluded",
+            "reason": "selected_for_context" if included else "excluded_by_llm_rerank",
+        })
+
+    trace = {
+        "retrieve_ms": round(retrieve_ms or 0.0, 1),
+        "rerank_ms": rerank_ms,
+        "select_ms": sel_ms,
+        "generate_ms": gen_ms,
+        "total_ms": round((time.perf_counter() - t_total) * 1000 + (retrieve_ms or 0.0), 1),
+        "provider": provider,
+        "candidates": len(reranked),
+        "selected_count": len(selected),
+        "excluded_count": len(reranked) - len(selected),
+        "items": trace_items,
+    }
     return {
-        "answer": "Top matching segments (configure a free Gemini or Groq key for reasoned synthesis):\n\n" + "\n".join(bullets),
-        "reasoning": "Matched using stemmed BM25 + hybrid ranking (no active LLM key for reranking).",
-        "confidence": "low",
-        "provider": "extractive",
-        "chunks": chunks,
+        "answer": answer_txt,
+        "reasoning": reasoning_txt,
+        "confidence": conf,
+        "provider": provider,
+        "chunks": selected,
+        "trace": trace,
     }
 
 

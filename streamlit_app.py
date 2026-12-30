@@ -3,6 +3,7 @@
 import base64
 import html
 import json
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -55,6 +56,7 @@ for k, v in (
     ("reasoning", ""),
     ("confidence", ""),
     ("answer_provider", ""),
+    ("trace", None),
     ("clips", {}),
     ("history", []),
     ("notes_text", ""),
@@ -693,6 +695,30 @@ button[kind="primary"]:hover, button[data-testid="stBaseButton-primary"]:hover,
 }
 .reason-line strong { color: var(--mist); font-weight: 500; }
 
+/* Compact Observability Trace Table */
+.trace-kpis {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.trace-kpi {
+  background: var(--recessed); border: 1px solid var(--slate); border-radius: 8px; padding: 8px 10px;
+}
+.trace-kpi span { display: block; font: 400 10px/1 var(--mono); color: var(--smoke); text-transform: uppercase; letter-spacing: 0.05em; }
+.trace-kpi b { display: block; font: 500 14px/1.3 var(--mono); color: var(--white); margin-top: 4px; }
+.trace-row {
+  display: grid; grid-template-columns: 76px minmax(0, 1.3fr) 110px 72px 1fr;
+  gap: 8px; align-items: center; padding: 7px 10px;
+  border-top: 1px solid #1b1c1e; font: 400 11px/1.3 var(--mono); color: var(--ash);
+}
+.trace-row:first-of-type { border-top: none; }
+.trace-in { color: var(--success); }
+.trace-ex { color: var(--coral); }
+@media (max-width: 640px) {
+  .trace-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .trace-row { grid-template-columns: 70px 1fr 78px; }
+  .trace-row .tr-hide { display: none; }
+}
+
 /* Clip Thumbnail Cards — Key Shadow Stack (no drop shadows) */
 .clip-card {
   background: var(--card);
@@ -789,9 +815,10 @@ div[data-testid="stElementContainer"]:has(.file-row) { margin-bottom: 0 !importa
 
 
 def _run_search(query_text: str, active_filter: list[str]) -> None:
-    """Execute query expansion, hybrid RRF retrieval, and anti-hallucination reasoning."""
+    """Execute query expansion, hybrid RRF retrieval, outcome rerank, and emit full observability trace."""
     try:
         with st.spinner("Expanding query, searching segments, and reasoning..."):
+            t_ret = time.perf_counter()
             candidates = retrieve_data(
                 query_text,
                 top_k=max(int(st.session_state.filter_top_k), 10),
@@ -800,12 +827,19 @@ def _run_search(query_text: str, active_filter: list[str]) -> None:
                 mode=st.session_state.filter_mode,
                 expand=True,
             )
-            res = answer_with_reasoning(query_text, candidates, history=st.session_state.history)
+            ret_ms = (time.perf_counter() - t_ret) * 1000
+            res = answer_with_reasoning(
+                query_text,
+                candidates,
+                history=st.session_state.history,
+                retrieve_ms=ret_ms,
+            )
         st.session_state.last_query = query_text
         st.session_state.answer = res["answer"]
         st.session_state.reasoning = res["reasoning"]
         st.session_state.confidence = res["confidence"]
         st.session_state.answer_provider = res["provider"]
+        st.session_state.trace = res.get("trace")
         st.session_state.results = res["chunks"][: int(st.session_state.filter_top_k)]
         st.session_state.history.append({"query": query_text, "answer": res["answer"]})
     except Exception as e:
@@ -1099,6 +1133,36 @@ def main() -> None:
             st.markdown(st.session_state.answer)
             if st.session_state.reasoning:
                 st.markdown(f'<div class="reason-line"><strong>Reasoning:</strong> {_esc(st.session_state.reasoning)}</div>', unsafe_allow_html=True)
+
+            tr = st.session_state.trace
+            if tr:
+                with st.expander(
+                    f"Trace · {tr['selected_count']}/{tr['candidates']} kept · {tr['excluded_count']} excluded · {tr['total_ms']:.0f}ms",
+                    expanded=False,
+                ):
+                    st.markdown(
+                        f'<div class="trace-kpis">'
+                        f'<div class="trace-kpi"><span>Retrieve</span><b>{tr["retrieve_ms"]:.0f}ms</b></div>'
+                        f'<div class="trace-kpi"><span>Rerank</span><b>{tr["rerank_ms"]:.1f}ms</b></div>'
+                        f'<div class="trace-kpi"><span>Select</span><b>{tr["select_ms"]:.1f}ms</b></div>'
+                        f'<div class="trace-kpi"><span>Generate</span><b>{tr["generate_ms"]:.0f}ms</b></div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+                    rows_html = "".join(
+                        f'<div class="trace-row">'
+                        f'<span class="{"trace-in" if it["status"] == "included" else "trace-ex"}">{it["status"].upper()}</span>'
+                        f'<span>{_esc(it["doc"])} [{_esc(it["ts"])}]</span>'
+                        f'<span class="tr-hide">{it["raw_score"]:.2f} → {it["rerank_score"]:.2f}</span>'
+                        f'<span>{it["outcome_boost"]:+.2f}</span>'
+                        f'<span class="tr-hide">{_esc(it["reason"])} · {_esc(",".join(it["signals"]))}</span>'
+                        f'</div>'
+                        for it in tr["items"]
+                    )
+                    st.markdown(rows_html, unsafe_allow_html=True)
+                    if st.button("↻ Regenerate & verify", key="regen_verify"):
+                        _run_search(st.session_state.last_query, active_filter)
+                        st.rerun()
 
         # Visual Thumbnail Clip Grid (2 columns on desktop!)
         if st.session_state.results:
